@@ -923,17 +923,19 @@ fn get_hex_number(text: &str) -> (Tok, usize) {
 // Given the text for a number literal and the length for the characters that match to the number
 // portion, checks for a typed suffix.
 fn get_number_maybe_with_suffix(text: &str, num_text_len: usize) -> (Tok, usize) {
+    use crate::shared::{SIGNED_INT_SUFFIXES, UNSIGNED_INT_SUFFIXES};
     let rest = &text[num_text_len..];
-    if rest.starts_with("u8") {
-        (Tok::NumTypedValue, num_text_len + 2)
-    } else if rest.starts_with("u64") || rest.starts_with("u16") || rest.starts_with("u32") {
-        (Tok::NumTypedValue, num_text_len + 3)
-    } else if rest.starts_with("u128") || rest.starts_with("u256") {
-        (Tok::NumTypedValue, num_text_len + 4)
-    } else {
-        // No typed suffix
-        (Tok::NumValue, num_text_len)
+    for suffix in UNSIGNED_INT_SUFFIXES {
+        if rest.starts_with(suffix) {
+            return (Tok::NumTypedValue, num_text_len + suffix.len());
+        }
     }
+    for suffix in SIGNED_INT_SUFFIXES {
+        if rest.starts_with(suffix) {
+            return (Tok::NumTypedValue, num_text_len + suffix.len());
+        }
+    }
+    (Tok::NumValue, num_text_len)
 }
 
 // Return the length of the quoted string, or None if there is no closing quote.
