@@ -160,6 +160,11 @@ pub struct OffchainClusterConfig {
     pub jsonrpc_node_args: JsonRpcNodeArgs,
     pub graphql_config: GraphQlConfig,
     pub bootstrap_genesis: Option<BootstrapGenesis>,
+    /// Whether the graphql server should be configured to consume the kv-rpc's v2alpha experimental
+    /// query APIs (e.g. bitmap-backed `Query.transactions`). The kv-rpc server itself always serves
+    /// alpha; this flag controls whether the *graphql consumer* asserts the server has it. Default
+    /// false to preserve PG-path behavior for existing tests; flip to true for bitmap-path tests.
+    pub enable_experimental_query_apis: bool,
 }
 
 impl FullCluster {
@@ -343,6 +348,7 @@ impl OffchainCluster {
             jsonrpc_node_args,
             graphql_config,
             bootstrap_genesis,
+            enable_experimental_query_apis,
         }: OffchainClusterConfig,
         registry: &prometheus::Registry,
     ) -> anyhow::Result<Self> {
@@ -427,6 +433,7 @@ impl OffchainCluster {
                     .parse()
                     .expect("Failed to parse kv-rpc URI"),
             ),
+            enable_experimental_query_apis: Some(enable_experimental_query_apis),
             ..Default::default()
         };
 
@@ -750,6 +757,7 @@ impl Default for OffchainClusterConfig {
             jsonrpc_node_args: Default::default(),
             graphql_config: Default::default(),
             bootstrap_genesis: None,
+            enable_experimental_query_apis: false,
         }
     }
 }
