@@ -30,7 +30,7 @@ pub enum QueryType {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
-enum CursorKind {
+pub enum CursorKind {
     Item,
     Boundary,
 }
@@ -361,7 +361,7 @@ impl CheckpointRange {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
-struct CursorToken {
+pub struct CursorToken {
     query_type: QueryType,
     kind: CursorKind,
     checkpoint: u64,

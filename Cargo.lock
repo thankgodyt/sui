@@ -15473,6 +15473,7 @@ dependencies = [
  "sui-pg-db",
  "sui-protocol-config",
  "sui-rpc",
+ "sui-rpc-api",
  "sui-sdk-types",
  "sui-sql-macro",
  "sui-types",
