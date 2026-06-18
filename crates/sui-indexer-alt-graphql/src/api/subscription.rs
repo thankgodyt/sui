@@ -4,14 +4,20 @@
 use std::sync::Arc;
 
 use async_graphql::Context;
+use async_graphql::connection::CursorType;
+use async_graphql::connection::Edge;
+use async_graphql::connection::EmptyFields;
 use futures::StreamExt;
 use sui_indexer_alt_reader::ledger_grpc_reader::LedgerGrpcReader;
 
 use crate::api::scalars::uint53::UInt53;
 use crate::api::types::checkpoint::CCheckpoint;
 use crate::api::types::checkpoint::Checkpoint;
+use crate::api::types::event::CEvent;
 use crate::api::types::event::Event;
+use crate::api::types::event::EventCursor;
 use crate::api::types::event::filter::EventFilter;
+use crate::api::types::transaction::CTransaction;
 use crate::api::types::transaction::Transaction;
 use crate::api::types::transaction::filter::TransactionFilter;
 use crate::config::Limits;
@@ -37,7 +43,10 @@ impl Subscription {
         ctx: &Context<'_>,
         after: Option<CCheckpoint>,
         after_checkpoint: Option<UInt53>,
-    ) -> Result<impl futures::Stream<Item = Result<Checkpoint, RpcError>>, RpcError> {
+    ) -> Result<
+        impl futures::Stream<Item = Result<Edge<String, Checkpoint, EmptyFields>, RpcError>>,
+        RpcError,
+    > {
         let package_store: &Arc<StreamingPackageStore> = ctx.data()?;
         let limits: &Limits = ctx.data()?;
         let config: &SubscriptionConfig = ctx.data()?;
@@ -57,16 +66,21 @@ impl Subscription {
 
         Ok(stream.map(move |item| {
             item.map(|processed| {
+                let sequence_number = processed.summary.sequence_number;
                 let scope = Scope::for_streamed_checkpoint(
                     package_store.clone(),
                     resolver_limits.clone(),
                     processed.clone(),
                 );
-                Checkpoint {
-                    sequence_number: processed.summary.sequence_number,
-                    scope,
-                    streamed_data: Some(processed),
-                }
+                let cursor = CCheckpoint::new(sequence_number).encode_cursor();
+                Edge::new(
+                    cursor,
+                    Checkpoint {
+                        sequence_number,
+                        scope,
+                        streamed_data: Some(processed),
+                    },
+                )
             })
         }))
     }
@@ -82,7 +96,10 @@ impl Subscription {
         &self,
         ctx: &Context<'_>,
         filter: Option<TransactionFilter>,
-    ) -> Result<impl futures::Stream<Item = Result<Transaction, RpcError>>, RpcError> {
+    ) -> Result<
+        impl futures::Stream<Item = Result<Edge<String, Transaction, EmptyFields>, RpcError>>,
+        RpcError,
+    > {
         let package_store: &Arc<StreamingPackageStore> = ctx.data()?;
         let limits: &Limits = ctx.data()?;
         let broadcast: &Arc<SubscriptionBroadcast> = ctx.data()?;
@@ -108,7 +125,9 @@ impl Subscription {
                             if !filter.matches(&tx.contents) {
                                 continue;
                             }
-                            yield Transaction::with_contents(scope.clone(), tx.contents.clone());
+                            let cursor = CTransaction::new(tx.tx_sequence_number).encode_cursor();
+                            yield Transaction::with_contents(scope.clone(), tx.contents.clone())
+                                .map(|transaction| Edge::new(cursor, transaction));
                         }
                     }
                     Err(e) => {
@@ -131,7 +150,10 @@ impl Subscription {
         &self,
         ctx: &Context<'_>,
         filter: Option<EventFilter>,
-    ) -> Result<impl futures::Stream<Item = Result<Event, RpcError>>, RpcError> {
+    ) -> Result<
+        impl futures::Stream<Item = Result<Edge<String, Event, EmptyFields>, RpcError>>,
+        RpcError,
+    > {
         let package_store: &Arc<StreamingPackageStore> = ctx.data()?;
         let limits: &Limits = ctx.data()?;
         let broadcast: &Arc<SubscriptionBroadcast> = ctx.data()?;
@@ -161,16 +183,24 @@ impl Subscription {
                                 if !filter.matches(&native) {
                                     continue;
                                 }
-                                yield Ok(Event {
-                                    scope: scope.with_active_transaction_contents(
-                                        digest,
-                                        tx.contents.clone(),
-                                    ),
-                                    native,
-                                    transaction_digest: digest,
-                                    sequence_number: idx as u64,
-                                    timestamp_ms,
-                                });
+                                let cursor = CEvent::new(EventCursor {
+                                    tx_sequence_number: tx.tx_sequence_number,
+                                    ev_sequence_number: idx as u64,
+                                })
+                                .encode_cursor();
+                                yield Ok(Edge::new(
+                                    cursor,
+                                    Event {
+                                        scope: scope.with_active_transaction_contents(
+                                            digest,
+                                            tx.contents.clone(),
+                                        ),
+                                        native,
+                                        transaction_digest: digest,
+                                        sequence_number: idx as u64,
+                                        timestamp_ms,
+                                    },
+                                ));
                             }
                         }
                     }
