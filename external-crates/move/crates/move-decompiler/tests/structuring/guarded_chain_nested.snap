@@ -1,0 +1,13 @@
+---
+source: crates/move-decompiler/tests/tests.rs
+---
+if <((__c0 & __c1) | (__c2 & !__c0))> {
+    { 3 }
+} else {
+    if <((__c4 & __c6) | (__c7 & !__c4))> {
+        { 8 }
+    } else {
+        { 10 }
+    }
+}
+{ 20 }

@@ -1,10 +1,12 @@
 // Copyright (c) The Move Contributors
 // SPDX-License-Identifier: Apache-2.0
 
+pub(crate) mod acyclic;
 pub(crate) mod ast;
 pub(crate) mod dom_tree;
 pub(crate) mod graph;
 pub(crate) mod hoist_declarations;
+pub(crate) mod predicates;
 pub(crate) mod term_reconstruction;
 
 use crate::{
@@ -27,10 +29,30 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 // compilation to avoid some of the more-complex structuring issues that arise in general
 // decompilation.
 
+/// Read-only context threaded through the structurer pipeline. Bundles the three references
+/// that every internal step needs:
+/// - `config` - for debug-print gating and structuring-policy toggles.
+/// - `terms` - per-block lowered `Exp` content, consulted by `bodies_equivalent` in the
+///   reaching diamond folder and by the lowering layer (`translate.rs`) downstream.
+/// - `original_input` - the raw per-block `Input` map *as captured before* `structure_nodes`
+///   began draining its mutable working copy. `structure_loop` and the speculative path use
+///   it to hand the reaching structurer the original Code/Condition shape of a loop body
+///   without having to re-derive it from the partially-structured `input`.
+///
+/// `Copy` so the context can be passed by value through the recursion without per-call
+/// `&ctx` plumbing. The three contained refs are themselves `Copy`.
+#[derive(Clone, Copy)]
+pub(crate) struct StructureContext<'a> {
+    pub config: &'a config::Config,
+    pub terms: &'a BTreeMap<D::Label, crate::ast::Exp>,
+    pub original_input: &'a BTreeMap<D::Label, D::Input>,
+}
+
 pub(crate) fn structure(
     config: &config::Config,
     mut input: BTreeMap<D::Label, D::Input>,
     entry_node: D::Label,
+    terms: &BTreeMap<D::Label, crate::ast::Exp>,
 ) -> (D::Structured, Vec<u64>) {
     // Native functions have empty basic blocks - return early to avoid panicking in Graph::new
     if input.is_empty() {
@@ -38,9 +60,18 @@ pub(crate) fn structure(
     }
 
     let mut graph = Graph::new(config, &input, entry_node);
-    // Capture node ids up front — `structure_nodes` drains `input` as it processes each
+    // Capture node ids up front - `structure_nodes` drains `input` as it processes each
     // node, so by the time we report `unemitted` the map is empty.
     let all_nodes: Vec<NodeIndex> = input.keys().copied().collect();
+    // Snapshot of the raw per-block input map. The dom-tree path drains entries from `input`
+    // as it walks; `structure_loop` consults the snapshot to feed the reaching-condition
+    // acyclic structurer the original Code/Condition shape for the loop body region.
+    let original_input: BTreeMap<D::Label, D::Input> = input.clone();
+    let ctx = StructureContext {
+        config,
+        terms,
+        original_input: &original_input,
+    };
 
     let mut structured_blocks: BTreeMap<D::Label, D::Structured> = BTreeMap::new();
 
@@ -54,8 +85,32 @@ pub(crate) fn structure(
         println!();
     }
 
+    if config.debug_print.control_flow_graph
+        && let Some(reach) = acyclic::reaching_conditions(&input, entry_node)
+    {
+        print_heading("reaching conditions");
+        for (node, formula) in &reach {
+            println!("R({}) = {formula}", node.index());
+        }
+    }
+
+    // Reaching-condition acyclic structuring (No More Gotos): for a loop-free function, try
+    // building the clean nested form directly. It only takes over when it folds a guarded
+    // skip into a compound condition (otherwise returns `None`), so clean functions and any
+    // function with loops fall through to the dom-tree structurer unchanged.
+    if graph.loop_heads.is_empty()
+        && let Some(mut body) = acyclic::structure(config, terms, &input, entry_node)
+    {
+        flatten_sequence(&mut body);
+        for n in &all_nodes {
+            graph.mark_emitted(n.index() as u64);
+        }
+        let unemitted = graph.unemitted_from(&all_nodes);
+        return (body, unemitted);
+    }
+
     structure_nodes(
-        config,
+        ctx,
         &mut input,
         entry_node,
         &mut graph,
@@ -75,12 +130,12 @@ pub(crate) fn structure(
 // immediate dom-tree child of the conditional, and emitting `Jump` for arms targeting the
 // post-dominator (the convergence point) or arms whose target lies outside the dom subtree.
 // After building the IfElse/Switch, any *other* `ichildren` of the conditional that are
-// still in `structured_blocks` are "orphans" — every CFG path to them goes through the
+// still in `structured_blocks` are "orphans" - every CFG path to them goes through the
 // conditional, so they semantically belong in our sequence. We append them and walk the
 // IfElse/Switch's tail positions to drop `Jump`s targeting the now-adjacent block.
 //
 // Each structurer makes its decisions locally using `ichildren`, the immediate
-// post-dominator, and the optional `loop_successor` for loop-head calls — no threaded
+// post-dominator, and the optional `loop_successor` for loop-head calls - no threaded
 // next-sibling context. Loop-body RPO adjacency (body[i]'s next is body[i+1]) is handled
 // separately in `structure_loop`'s body assembly via pairwise `elide_tail_jump_to`.
 
@@ -90,19 +145,22 @@ fn entry_label(s: &D::Structured) -> Option<NodeIndex> {
     use D::Structured as DS;
     match s {
         DS::Block(code) => Some(NodeIndex::new(*code as usize)),
-        DS::IfElse(code, _, _) => Some(NodeIndex::new(*code as usize)),
         DS::Switch(code, _, _) => Some(NodeIndex::new(*code as usize)),
         DS::JumpIf(_, code, _, _) => Some(NodeIndex::new(*code as usize)),
         DS::Loop(label, _) => Some(*label),
         DS::Seq(items) => items.iter().find_map(entry_label),
         DS::Break(_) | DS::Continue(_) | DS::Jump(_, _) => None,
+        // A single-atom `CondIf` (the dom-tree structurer's product) has the atom's block
+        // as its CFG entry. A compound-formula `CondIf` is a recovered boolean over multiple
+        // condition blocks - no single entry.
+        DS::CondIf(cond, _, _) => cond.as_cond_atom(),
         // Dispatch synthesis nodes carry no CFG entry of their own.
         DS::Let(_) | DS::Assign(_, _) | DS::SelectorMatch(_, _) => None,
     }
 }
 
 /// Drop any `Jump(_, target)` sitting at a tail position of `s`. Walks through `Seq`'s last
-/// item, both `IfElse` arms, and every `Switch` arm. Doesn't descend into `Loop` bodies —
+/// item, both `IfElse` arms, and every `Switch` arm. Doesn't descend into `Loop` bodies -
 /// they don't fall through. When the tail Jump is the last item of a `Seq`, pop it (rather
 /// than replacing with an empty `Seq`) so we don't leave stray empties behind.
 fn elide_tail_jump_to(s: &mut D::Structured, target: NodeIndex) {
@@ -118,7 +176,7 @@ fn elide_tail_jump_to(s: &mut D::Structured, target: NodeIndex) {
                 elide_tail_jump_to(last, target);
             }
         }
-        DS::IfElse(_, conseq, alt) => {
+        DS::CondIf(_, conseq, alt) => {
             elide_tail_jump_to(conseq, target);
             if let Some(alt_inner) = alt.as_mut().as_mut() {
                 elide_tail_jump_to(alt_inner, target);
@@ -154,7 +212,7 @@ fn elide_inter_item_gotos(items: &mut [D::Structured]) {
 }
 
 fn structure_nodes(
-    config: &config::Config,
+    ctx: StructureContext<'_>,
     input: &mut BTreeMap<NodeIndex, ast::Input>,
     entry_node: NodeIndex,
     graph: &mut Graph,
@@ -163,15 +221,15 @@ fn structure_nodes(
     let mut post_order = DfsPostOrder::new(&graph.cfg, entry_node);
 
     while let Some(node) = post_order.next(&graph.cfg) {
-        if config.debug_print.structuring {
+        if ctx.config.debug_print.structuring {
             println!("Trying to structure node {node:#?}");
             println!("  > cur blocks: {:?}", structured_blocks.keys());
         }
         if graph.loop_heads.contains(&node) {
-            structure_loop(config, graph, structured_blocks, node, input);
+            structure_loop(ctx, graph, structured_blocks, node, input);
         } else {
             structure_acyclic(
-                config,
+                ctx,
                 graph,
                 structured_blocks,
                 node,
@@ -184,19 +242,22 @@ fn structure_nodes(
 
 #[allow(clippy::expect_fun_call)]
 fn structure_loop(
-    config: &config::Config,
+    ctx: StructureContext<'_>,
     graph: &mut Graph,
     structured_blocks: &mut BTreeMap<NodeIndex, D::Structured>,
     loop_head: NodeIndex,
     input: &mut BTreeMap<D::Label, D::Input>,
 ) {
+    let config = ctx.config;
+    let terms = ctx.terms;
+    let original_input = ctx.original_input;
     if config.debug_print.structuring {
         println!("structuring loop at node {loop_head:#?}");
     }
     let (loop_nodes, succ_nodes) = graph.find_loop_nodes(loop_head);
 
     // Partition succs into "owned by this loop's scope" (dominated by `loop_head`) and the
-    // rest. Only owned succs become part of this loop's structure — unowned ones are
+    // rest. Only owned succs become part of this loop's structure - unowned ones are
     // latch-bound to an enclosing scope (outer-loop break/continue target, or a join in an
     // ancestor's region) and their Jumps stay raw for the outer pass to handle.
     let owned_succs: Vec<NodeIndex> = {
@@ -216,13 +277,44 @@ fn structure_loop(
     }
 
     // Decide between dispatch mode or single-exit:
-    // - multiple owned successors -> synthesize a selector local + match)
-    // - single-exit mode-> `insert_breaks` rewrites Jumps to the successor as `Break`.
+    // - multiple owned successors -> synthesize a selector local + match
+    // - single-exit mode -> `insert_breaks` rewrites Jumps to the successor as `Break`.
     // For classic mode we pick `min(succ_nodes)` as the break target even when it's
     // NOT dominated by `loop_head`; we have to pick something, and this lets us break
     // correctly out of the loop into whatever the structurer places after.
     // Only the post-loop body placement is gated on ownership.
+    //
+    // Speculative path: when `owned_succs.len() > 1`, before committing to dispatch we try
+    // single-exit + sibling-place-the-rest. If the body has no residual `Jump` targeting a
+    // non-primary owned succ after `insert_breaks`, the multi-owned-succ shape is "spurious"
+    // - the extra succs are forward post-loop blocks that aren't reached from inside the
+    // body - and we keep the cleaner sibling layout. Otherwise the body has real per-exit
+    // divergence and we fall back to dispatch.
     let multi_successor_mode = owned_succs.len() > 1;
+    if multi_successor_mode {
+        let mut spec_graph = graph.clone();
+        let mut spec_blocks = structured_blocks.clone();
+        let mut spec_input = input.clone();
+        let primary = owned_succs.iter().copied().min().unwrap();
+
+        if try_structure_loop_without_dispatch(
+            ctx,
+            &mut spec_graph,
+            &mut spec_blocks,
+            &mut spec_input,
+            loop_head,
+            &loop_nodes,
+            &succ_nodes,
+            &owned_succs,
+            primary,
+        ) {
+            *graph = spec_graph;
+            *structured_blocks = spec_blocks;
+            *input = spec_input;
+            return;
+        }
+    }
+
     let loop_successor: Option<NodeIndex> = if multi_successor_mode {
         // Suppress single-target break-rewriting: in dispatch mode EVERY owned-succ Jump gets
         // rewritten to `Assign(sel, k); Break(loop_head)` by the dispatch pass below, not by
@@ -233,7 +325,7 @@ fn structure_loop(
     };
 
     structure_acyclic(
-        config,
+        ctx,
         graph,
         structured_blocks,
         loop_head,
@@ -241,28 +333,59 @@ fn structure_loop(
         /*loop_successor*/ loop_successor,
     );
 
-    // Emit body nodes in reverse post-order restricted to `loop_nodes`. After
-    // `structure_acyclic_region` has absorbed arm children into structured IfElse/Switch
-    // nodes, the only Seq-level siblings of an in-body IfElse are nodes the IfElse does
-    // not structurally contain, and RPO places the IfElse's post-dominator immediately
-    // after them. That adjacency is what makes the `LatchKind::InLoop` Jump drop in
-    // `insert_breaks` sound: falling through goes to the right node.
-    //
-    // Sort order over NodeIndex would only give the same answer when the upstream
-    // bytecode happens to lay blocks out in CFG-flow order, which is true today but
-    // isn't an asserted invariant.
-    let body_order = reverse_post_order_within(&graph.cfg, loop_head, &loop_nodes);
+    // Reaching-condition acyclic structuring for the loop body. For non-dispatch loops we try
+    // building the body as a single `Structured` from the raw block-level snapshot, then run
+    // `insert_breaks` once over the whole result. Region-exit edges (back edge to `loop_head`,
+    // break-target edges to the chosen succ) are emitted as `Jump(GotoSource::ReachingExit,
+    // ...)` by the reaching structurer and rewritten to `Continue`/`Break` by `insert_breaks`.
+    // If reaching can't handle the body's shape (e.g. it contains a `Switch`/`Match`), it
+    // returns `None` and we fall through to the dom-tree body assembly below.
+    let reaching_body: Option<D::Structured> = if !multi_successor_mode {
+        let region_input: BTreeMap<D::Label, D::Input> = original_input
+            .iter()
+            .filter(|(k, _)| loop_nodes.contains(k))
+            .map(|(k, v)| (*k, v.clone()))
+            .collect();
+        acyclic::structure_with_exit_jumps(config, terms, &region_input, loop_head, loop_head)
+    } else {
+        None
+    };
 
     let mut loop_body = vec![];
-    for node in body_order {
-        let Some(node) = structured_blocks.remove(&node) else {
-            continue;
-        };
-        let result = insert_breaks(&loop_nodes, loop_head, loop_successor, node);
-        loop_body.push(result);
+    if let Some(body) = reaching_body {
+        // Discard dom-tree-produced structured forms for body nodes - reaching builds the
+        // whole body in one go from the raw input. Post-loop succ nodes (owned_succs that are
+        // outside `loop_nodes`) keep their entries; the wrapping logic below still consumes
+        // them for the post-loop append / dispatch arm assembly.
+        for n in &loop_nodes {
+            structured_blocks.remove(n);
+        }
+        let body_with_breaks = insert_breaks(&loop_nodes, loop_head, loop_successor, body);
+        loop_body.push(body_with_breaks);
+    } else {
+        // Dom-tree body assembly: emit body nodes in reverse post-order restricted to
+        // `loop_nodes`. After `structure_acyclic_region` has absorbed arm children into
+        // structured IfElse/Switch nodes, the only Seq-level siblings of an in-body IfElse
+        // are nodes the IfElse does not structurally contain, and RPO places the IfElse's
+        // post-dominator immediately after them. That adjacency is what makes the
+        // `LatchKind::InLoop` Jump drop in `insert_breaks` sound: falling through goes to
+        // the right node.
+        //
+        // Sort order over NodeIndex would only give the same answer when the upstream
+        // bytecode happens to lay blocks out in CFG-flow order, which is true today but
+        // isn't an asserted invariant.
+        let body_order = reverse_post_order_within(&graph.cfg, loop_head, &loop_nodes);
+        for node in body_order {
+            let Some(node) = structured_blocks.remove(&node) else {
+                continue;
+            };
+            let result = insert_breaks(&loop_nodes, loop_head, loop_successor, node);
+            loop_body.push(result);
+        }
+        // Drop tail-Jumps in body[i] that target body[i+1]'s entry: RPO adjacency makes them
+        // jumps to their own fall-through.
+        elide_inter_item_gotos(&mut loop_body);
     }
-    // Jumps that target the next item's entry.
-    elide_inter_item_gotos(&mut loop_body);
 
     let result = if multi_successor_mode {
         emit_dispatch_arms(graph, structured_blocks, loop_head, &owned_succs, loop_body)
@@ -329,7 +452,8 @@ fn emit_dispatch_arms(
     // Each arm clones its tail; `compress_dispatch_cascade` later folds the duplication
     // back into the `if (sel <= K)` form.
     //
-    // TODO: consider revisiting with NMG NCD + reaching conditions once reaching lands.
+    // TODO: consider replacing with the NMG NCD algorithm using the reaching-condition
+    // machinery in `acyclic`.
     let owned_set: HashSet<NodeIndex> = owned_succs.iter().copied().collect();
     let cascade_next: HashMap<NodeIndex, NodeIndex> = owned_succs
         .iter()
@@ -372,7 +496,7 @@ fn emit_dispatch_arms(
 
 /// Single-owned-succ (or zero) case: classic post-loop sibling placement. Jumps to the
 /// chosen succ already became `Break(loop_head)` in `insert_breaks`. Only the OWNED
-/// succ's body gets placed here — unowned succs (latch-bound to an outer scope) are
+/// succ's body gets placed here - unowned succs (latch-bound to an outer scope) are
 /// placed by that outer scope's pass; we leave them in `structured_blocks` for it to
 /// consume.
 fn emit_single_exit_loop(
@@ -393,6 +517,133 @@ fn emit_single_exit_loop(
         result = D::Structured::Seq(vec![result, succ_structured]);
     }
     result
+}
+
+/// Speculatively structure a multi-owned-succ loop as a single-exit loop + sibling-placed
+/// owned succs. Returns `true` on success - caller commits the speculative `graph`,
+/// `structured_blocks`, and `input` state. Returns `false` if the body retains `Jump`/
+/// `JumpIf` targeting a non-primary owned succ after `insert_breaks` (i.e., the multi-owned
+/// shape is real per-exit divergence, not spurious post-loop chaining), so dispatch is
+/// needed.
+///
+/// Layout on success: `Seq[Loop(body), primary_body, other_succ_0, ..., other_succ_N]` in
+/// CFG RPO order. `elide_inter_item_gotos` across the sibling chain collapses tail Jumps
+/// between adjacent owned-succ bodies.
+fn try_structure_loop_without_dispatch(
+    ctx: StructureContext<'_>,
+    graph: &mut Graph,
+    structured_blocks: &mut BTreeMap<NodeIndex, D::Structured>,
+    input: &mut BTreeMap<D::Label, D::Input>,
+    loop_head: NodeIndex,
+    loop_nodes: &HashSet<NodeIndex>,
+    succ_nodes: &HashSet<NodeIndex>,
+    owned_succs: &[NodeIndex],
+    primary: NodeIndex,
+) -> bool {
+    let config = ctx.config;
+    let terms = ctx.terms;
+    let original_input = ctx.original_input;
+    let non_primary: HashSet<NodeIndex> = owned_succs
+        .iter()
+        .copied()
+        .filter(|n| *n != primary)
+        .collect();
+
+    structure_acyclic(
+        ctx,
+        graph,
+        structured_blocks,
+        loop_head,
+        input,
+        /*loop_successor*/ Some(primary),
+    );
+
+    // Reaching-condition acyclic structuring for the loop body - same hook the
+    // single-exit `structure_loop` path uses. We try reaching on the raw block-level
+    // snapshot trimmed to `loop_nodes`; on success the body is one Structured form ready
+    // for `insert_breaks` once. On failure we fall through to the dom-tree body assembly
+    // below.
+    let reaching_body: Option<D::Structured> = {
+        let region_input: BTreeMap<D::Label, D::Input> = original_input
+            .iter()
+            .filter(|(k, _)| loop_nodes.contains(k))
+            .map(|(k, v)| (*k, v.clone()))
+            .collect();
+        acyclic::structure_with_exit_jumps(config, terms, &region_input, loop_head, loop_head)
+    };
+
+    let mut loop_body = vec![];
+    if let Some(body) = reaching_body {
+        for n in loop_nodes {
+            structured_blocks.remove(n);
+        }
+        let body_with_breaks = insert_breaks(loop_nodes, loop_head, Some(primary), body);
+        loop_body.push(body_with_breaks);
+    } else {
+        let body_order = reverse_post_order_within(&graph.cfg, loop_head, loop_nodes);
+        for node in body_order {
+            let Some(node) = structured_blocks.remove(&node) else {
+                continue;
+            };
+            let result = insert_breaks(loop_nodes, loop_head, Some(primary), node);
+            loop_body.push(result);
+        }
+        elide_inter_item_gotos(&mut loop_body);
+    }
+
+    // Check: any residual `Jump`/`JumpIf` targeting a non-primary owned succ means the body
+    // has real per-exit divergence we can't express without a selector. Bail to dispatch.
+    let body_seq = D::Structured::Seq(loop_body);
+    if has_jump_to(&body_seq, &non_primary) {
+        return false;
+    }
+    let D::Structured::Seq(loop_body) = body_seq else {
+        unreachable!()
+    };
+
+    graph.update_loop_info(loop_head);
+    let loop_expr = D::Structured::Loop(loop_head, Box::new(D::Structured::Seq(loop_body)));
+
+    // Place primary first (it's where `Break(loop_head)` lands), then the rest in CFG RPO
+    // order so cascade-style chains lay out in flow order and `elide_inter_item_gotos` can
+    // drop tail Jumps between adjacent siblings.
+    let mut tail = vec![loop_expr];
+    let succ_set: HashSet<NodeIndex> = succ_nodes.iter().copied().collect();
+    let succ_rpo = reverse_post_order_within(&graph.cfg, primary, &succ_set);
+    let mut placed: HashSet<NodeIndex> = HashSet::new();
+    for n in std::iter::once(primary).chain(succ_rpo.into_iter()) {
+        if !owned_succs.contains(&n) || !placed.insert(n) {
+            continue;
+        }
+        if let Some(body) = structured_blocks.remove(&n) {
+            tail.push(body);
+        }
+    }
+    elide_inter_item_gotos(&mut tail);
+
+    structured_blocks.insert(loop_head, D::Structured::Seq(tail));
+    true
+}
+
+/// True if `s` contains any `Jump(_, t)` or `JumpIf(_, _, t1, t2)` with `t`/`t1`/`t2 in
+/// targets`. Recurses through every structured form including `Loop` and `Match` arms.
+fn has_jump_to(s: &D::Structured, targets: &HashSet<NodeIndex>) -> bool {
+    use D::Structured as DS;
+    match s {
+        DS::Jump(_, t) => targets.contains(t),
+        DS::JumpIf(_, _, t1, t2) => targets.contains(t1) || targets.contains(t2),
+        DS::Seq(items) => items.iter().any(|i| has_jump_to(i, targets)),
+        DS::CondIf(_, c, a) => {
+            has_jump_to(c, targets)
+                || a.as_ref()
+                    .as_ref()
+                    .is_some_and(|alt| has_jump_to(alt, targets))
+        }
+        DS::Switch(_, _, arms) => arms.iter().any(|(_, b)| has_jump_to(b, targets)),
+        DS::SelectorMatch(_, arms) => arms.iter().any(|(_, b)| has_jump_to(b, targets)),
+        DS::Loop(_, body) => has_jump_to(body, targets),
+        DS::Break(_) | DS::Continue(_) | DS::Block(_) | DS::Let(_) | DS::Assign(_, _) => false,
+    }
 }
 
 /// In dispatch mode, walk `s` and rewrite each jump in our dispatch map to instead exit
@@ -424,7 +675,11 @@ fn rewrite_jumps_for_dispatch(
             if then_dispatch.is_some() || else_dispatch.is_some() {
                 let then_body = then_dispatch.unwrap_or(DS::Jump(*src, *then_target));
                 let else_body = else_dispatch.unwrap_or(DS::Jump(*src, *else_target));
-                *s = DS::IfElse(*code, Box::new(then_body), Box::new(Some(else_body)));
+                *s = DS::CondIf(
+                    predicates::cond_atom(*code),
+                    Box::new(then_body),
+                    Box::new(Some(else_body)),
+                );
             }
         }
         DS::Seq(items) => {
@@ -432,7 +687,7 @@ fn rewrite_jumps_for_dispatch(
                 rewrite_jumps_for_dispatch(item, dispatch_map, sel_name, loop_head);
             }
         }
-        DS::IfElse(_, conseq, alt) => {
+        DS::CondIf(_, conseq, alt) => {
             rewrite_jumps_for_dispatch(conseq, dispatch_map, sel_name, loop_head);
             if let Some(alt_inner) = alt.as_mut().as_mut() {
                 rewrite_jumps_for_dispatch(alt_inner, dispatch_map, sel_name, loop_head);
@@ -466,7 +721,7 @@ fn insert_breaks(
     // Classification of a Jump/JumpIf target relative to *this* loop only. Anything that targets
     // an enclosing loop will be a raw `DS::Jump(target)` at this layer and gets reclassified
     // when the next-outer `structure_loop` runs `insert_breaks` and recurs into our `Loop`
-    // body — `Latch` is the fall-through that keeps the jump intact for that later pass.
+    // body - `Latch` is the fall-through that keeps the jump intact for that later pass.
     enum LatchKind {
         Continue,
         Break,
@@ -520,10 +775,10 @@ fn insert_breaks(
                 .collect::<Vec<_>>(),
         ),
         // Already-labeled Break/Continue (emitted by a nested loop's earlier insert_breaks)
-        // target some inner loop, not this one — pass through unchanged.
+        // target some inner loop, not this one - pass through unchanged.
         DS::Break(_) | DS::Continue(_) => node,
-        DS::IfElse(code, conseq, alt) => DS::IfElse(
-            code,
+        DS::CondIf(cond, conseq, alt) => DS::CondIf(
+            cond,
             Box::new(insert_breaks(
                 loop_nodes,
                 loop_head,
@@ -553,7 +808,7 @@ fn insert_breaks(
                 (conseq_lk, alt_lk) => {
                     let conseq = lower_conseq(conseq_lk, loop_head, next);
                     let alt = lower_alt(alt_lk, loop_head, other);
-                    DS::IfElse(code, conseq, alt)
+                    DS::CondIf(predicates::cond_atom(code), conseq, alt)
                 }
             }
         }
@@ -594,13 +849,14 @@ fn insert_breaks(
 }
 
 fn structure_acyclic(
-    config: &config::Config,
+    ctx: StructureContext<'_>,
     graph: &mut Graph,
     structured_blocks: &mut BTreeMap<NodeIndex, D::Structured>,
     node: NodeIndex,
     input: &mut BTreeMap<D::Label, D::Input>,
     loop_successor: Option<NodeIndex>,
 ) {
+    let config = ctx.config;
     if graph.back_edges.contains_key(&node) {
         let result = structure_latch_node(config, graph, node, input.remove(&node).unwrap());
         structured_blocks.insert(node, result);
@@ -617,39 +873,9 @@ fn structure_acyclic(
     }
 }
 
-/// A CFG node with no outgoing edges — i.e. terminated by `return`/`abort`.
+/// A CFG node with no outgoing edges - i.e. terminated by `return`/`abort`.
 fn is_cfg_sink(target: NodeIndex, cfg: &petgraph::graph::DiGraph<(), ()>) -> bool {
     cfg.neighbors_directed(target, Direction::Outgoing).count() == 0
-}
-
-/// `Some(target)` iff every tail position of `s` is `Jump(_, target)` for the *same*
-/// `target`. Returns `None` for any tail that isn't a `Jump` and for multi-tail forms
-/// (IfElse/Switch) whose tails disagree on the target.
-fn unique_tail_jump_target(s: &D::Structured) -> Option<NodeIndex> {
-    use D::Structured as DS;
-    match s {
-        DS::Jump(_, target) => Some(*target),
-        DS::Seq(items) => items.last().and_then(unique_tail_jump_target),
-        DS::IfElse(_, conseq, alt) => {
-            let c = unique_tail_jump_target(conseq)?;
-            let a = unique_tail_jump_target(alt.as_ref().as_ref()?)?;
-            (c == a).then_some(c)
-        }
-        DS::Switch(_, _, arms) => {
-            let mut common: Option<NodeIndex> = None;
-            for (_, arm) in arms {
-                let t = unique_tail_jump_target(arm)?;
-                if let Some(prev) = common
-                    && prev != t
-                {
-                    return None;
-                }
-                common = Some(t);
-            }
-            common
-        }
-        _ => None,
-    }
 }
 
 /// Build the cascade rooted at `start` by repeatedly asking `step` for the next node to
@@ -659,14 +885,15 @@ fn unique_tail_jump_target(s: &D::Structured) -> Option<NodeIndex> {
 ///
 /// `consume = true`: pulls each body out of `source` (caller owns each cascade root and
 /// shouldn't see it again).
-/// `consume = false`: clones each body. The dispatch arm builder uses this — every owned
+/// `consume = false`: clones each body. The dispatch arm builder uses this - every owned
 /// succ K's arm needs its own copy of the cascade tail starting at K (the duplication
 /// `compress_dispatch_cascade` later folds back).
 ///
 /// Adjacent items in the cascade are pairwise fall-through neighbors by construction;
 /// `elide_inter_item_gotos` drops the inter-step `Jump`s before wrapping the body.
 ///
-/// TODO: consider revisiting with NMG NCD + reaching conditions once reaching lands.
+/// TODO: consider replacing with the NMG NCD algorithm using the reaching-condition
+/// machinery in `acyclic`.
 fn structure_cascade(
     start: NodeIndex,
     source: &mut BTreeMap<NodeIndex, D::Structured>,
@@ -700,18 +927,15 @@ fn structure_cascade(
 
     // Adjacent items are now structural fall-through neighbors.
     elide_inter_item_gotos(&mut chain);
-    let body = match chain.len() {
-        0 => D::Structured::Seq(vec![]),
-        1 => chain.into_iter().next().unwrap(),
-        _ => D::Structured::Seq(chain),
-    };
-    (body, consumed)
+    (D::Structured::seq_or_singleton(chain), consumed)
 }
 
 /// A node is "singly entered" iff exactly one of its CFG predecessors lies outside its own
 /// dom subtree. Predecessors inside the subtree are back-edges from a contained loop's
 /// latch; they don't represent independent entry into the scope. The `target` itself is part
-/// of the subtree so a self-loop's self-edge counts as a back-edge.
+/// of the subtree so a self-loop's self-edge counts as a back-edge. This is the criterion
+/// `arm_for` uses to decide whether an arm body owns its target outright (embed) or whether
+/// the target is a shared join point that other paths also reach (sibling-hoist).
 fn is_singly_entered(
     target: NodeIndex,
     cfg: &petgraph::graph::DiGraph<(), ()>,
@@ -768,11 +992,11 @@ fn structure_acyclic_region(
     ///   - `target` is an exit of an enclosing loop (and we're *not* at the head of that
     ///     loop): emit `Jump(ArmOutsideSubtree)`. The outer `structure_loop` will append
     ///     `target` after its `Loop` form, and `insert_breaks` will rewrite this Jump to a
-    ///     `Break`. We must not embed even if `target` is singly entered — that would bury
+    ///     `Break`. We must not embed even if `target` is singly entered - that would bury
     ///     the loop exit inside the body.
-    ///   - `target ∈ ichildren` and `target` is singly-entered (the only CFG predecessor
+    ///   - `target in ichildren` and `target` is singly-entered (the only CFG predecessor
     ///     outside its own dom subtree is the edge from `start`): embed the structured form
-    ///     as the arm body. Back-edges from inside `target`'s subtree don't count — a loop
+    ///     as the arm body. Back-edges from inside `target`'s subtree don't count - a loop
     ///     head is entered once from outside, even though its latch loops back in.
     ///   - Otherwise: emit `Jump(ArmOutsideSubtree)`. If `target` is a join point in our
     ///     scope, the owned-children hoist below places it as a sibling and elides this
@@ -851,7 +1075,11 @@ fn structure_acyclic_region(
             }
 
             graph.mark_emitted(code);
-            D::Structured::IfElse(code, Box::new(conseq_arm), Box::new(Some(alt_arm)))
+            D::Structured::CondIf(
+                predicates::cond_atom(code),
+                Box::new(conseq_arm),
+                Box::new(Some(alt_arm)),
+            )
         }
         D::Input::Variants(_lbl, code, enum_, items) => {
             let latches = items
@@ -897,8 +1125,8 @@ fn structure_acyclic_region(
                 })
                 .collect();
             graph.mark_emitted(code);
-            // Maybe we could reconstruct matches from the arms? It would require a lot more —
-            // and more painful — analysis.
+            // Maybe we could reconstruct matches from the arms? It would require a lot more -
+            // and more painful - analysis.
             D::Structured::Switch(code, enum_, arms)
         }
         D::Input::Code(..) => unreachable!("Code shortcut at top of structure_acyclic_region"),
@@ -906,35 +1134,16 @@ fn structure_acyclic_region(
 
     // Hoist orphan dom-tree children. After arm processing, any `ichildren` of `start` that
     // weren't absorbed as arms and weren't the loop successor remain in `structured_blocks`.
-    // They're "owned" by us: every CFG path to them goes through `start`, so they
-    // semantically belong in our sequence. We append them as siblings; whether we also elide
-    // tail `Jump`s targeting them is decided by `convergence_ok`.
+    // They're "owned" by us - every CFG path to them goes through `start` - so they
+    // semantically belong in our sequence. Append them as siblings; surviving tail `Jump`s
+    // to them flow to `goto_to_break` for labeled-break rewriting.
     //
-    // We always hoist to avoid leaking orphans. The convergence check only governs elision:
-    // when fall-through out of absorbed arms truly reaches our siblings, eliding tail Jumps is
-    // sound; when some absorbed-arm CFG path exits to a node we *can't* place here (a loop
-    // exit, an ancestor escape, or a sibling not in our `ichildren`), eliding would produce
-    // incorrect control flow, so we retain the jump.
-    //
-    // We skip both the hoist and the check at loop heads, relying on loop structuring to
-    // handle those situations.
-    //
-    // TODO: alternate orphans. The current logic places every orphan as a sibling in
-    // `hoist_order` (CFG-topo over the orphan-induced subgraph) and elides tail Jumps to
-    // each. This is correct when the orphans form a chain (orphan A reaches orphan B
-    // through the CFG, so A goes first and falls through to B), but it is *wrong* when
-    // two orphans P and Q are mutually exclusive — reached on disjoint paths through
-    // `start`'s arms (e.g. `start: A|B`; each of A/B further branches, and one branch
-    // leads to P, the other to Q, on both sides). Both have `idom = start`, so both are
-    // orphans; the CFG never visits both in a single execution, but sibling-hoist places
-    // them as `IfElse(...); P_body; Q_body`, which falls through from P into Q. This is
-    // masked when P's body always terminates (return/abort/break/continue), which covers
-    // many corpus cases (shared cleanup blocks), but is unsound in general. The principled
-    // fix is to wrap the IfElse in nested labeled blocks (`'go_q: { ... ; P_body; break
-    // 'outer }; Q_body`) and rewrite the offending arm-Jumps to `break` of the appropriate
-    // label — Move's `'label: { body }` form gives us exactly this control flow. That
-    // requires an `Exp::LabeledBlock` first-class AST node plus detection of alternate
-    // orphans here; tracked as a follow-up.
+    // We always hoist (otherwise the orphan leaks - its idom is `start`, no ancestor scope
+    // sees it as an ichild). We skip the hoist at loop heads: the loop's successor stays in
+    // `structured_blocks` so `structure_loop` can append it after the `Loop` form, and
+    // body-side ichildren are placed by the body-assembly logic. We also skip orphans that
+    // are succ_nodes of an enclosing loop - `structure_loop` for that outer loop will append
+    // them after its `Loop`, so we mustn't eat them at this inner level.
     let mut exp = vec![structured];
     if loop_successor.is_none() {
         let mut orphans: Vec<NodeIndex> = ichildren
@@ -954,17 +1163,12 @@ fn structure_acyclic_region(
     D::Structured::Seq(exp)
 }
 
-/// Place each orphan as a sibling of `seq`'s existing items, cascading downstream
-/// tail-Jump-reachable nodes that `start` dominates via `structure_cascade`. After each
-/// cascade, elide the IMMEDIATELY-PREVIOUS item's tail `Jump`s targeting this cascade's
-/// entry — pairwise (not "elide-all-prior") is the soundness boundary: a multi-orphan /
-/// divergent-arm-exit case would otherwise silently rewrite a Jump-to-some-other-orphan
-/// as fall-through to a different orphan. Some residual gotos remain in the output where
-/// this refusal to elide leaves them; `goto_to_break` later in the pipeline rewrites them
-/// to labeled breaks.
+/// Place each orphan as a sibling of `seq`'s existing items in CFG-topo order over the
+/// orphan-induced subgraph (`hoist_order`). Surviving tail `Jump`s flow to `goto_to_break`
+/// downstream for labeled-break rewriting.
 ///
 /// `orphans` should already be the filtered + sorted list (caller is closer to the source
-/// data — `ichildren` + scope-specific exclusions like `Some(c) != next` in
+/// data - `ichildren` + scope-specific exclusions like `Some(c) != next` in
 /// `structure_code_node`).
 fn hoist_orphans(
     graph: &Graph,
@@ -973,25 +1177,8 @@ fn hoist_orphans(
     structured_blocks: &mut BTreeMap<NodeIndex, D::Structured>,
     seq: &mut Vec<D::Structured>,
 ) {
-    let mut consumed_total: HashSet<NodeIndex> = HashSet::new();
     for orphan in hoist_order(graph, start, &orphans) {
-        if consumed_total.contains(&orphan) {
-            continue;
-        }
-        let (body, consumed) = structure_cascade(
-            orphan,
-            structured_blocks,
-            /*consume*/ true,
-            |_, body| {
-                unique_tail_jump_target(body).filter(|t| graph.dom_tree.dominates(orphan, *t))
-            },
-        );
-        consumed_total.extend(consumed);
-        if let Some(prev) = seq.last_mut()
-            && let Some(target) = entry_label(&body)
-        {
-            elide_tail_jump_to(prev, target);
-        }
+        let body = structured_blocks.remove(&orphan).unwrap();
         seq.push(body);
     }
 }
@@ -999,7 +1186,7 @@ fn hoist_orphans(
 /// Order orphan ichildren of `start` by CFG-reachability: each orphan should appear in the
 /// Seq after the orphan(s) whose subtrees branch to it. Topological sort over the subgraph
 /// induced by `orphans`, breaking cycles by index. In practice the orphan set is tiny
-/// (typically just one — the post-dom of the IfElse) and any ordering works.
+/// (typically just one - the post-dom of the IfElse) and any ordering works.
 fn hoist_order(graph: &Graph, _start: NodeIndex, orphans: &[NodeIndex]) -> Vec<NodeIndex> {
     let cfg = &graph.cfg;
     let set: HashSet<NodeIndex> = orphans.iter().copied().collect();
@@ -1087,11 +1274,11 @@ fn structure_code_node(
             ])
         }
         D::Input::Code(_, code, next) => {
-            // Fuse `next` only if it's our exclusive dom-tree child — i.e. it's in
+            // Fuse `next` only if it's our exclusive dom-tree child - i.e. it's in
             // `ichildren` and singly entered (no other path from outside its own subtree
             // reaches it). For Code nodes specifically, `ichildren.contains(&next)` already
             // implies single-entry (Code has only one CFG successor, so any other
-            // predecessor of `next` would prevent `next ∈ ichildren`); we spell the
+            // predecessor of `next` would prevent `next in ichildren`); we spell the
             // `is_singly_entered` check explicitly so the principle reads identically to
             // `arm_for`'s: fold the target into our region iff control enters it
             // exclusively through this edge. The `enclosing_loop_exits` guard prevents
@@ -1117,7 +1304,7 @@ fn structure_code_node(
                     seq.push(successor);
                 }
                 Some(next) => {
-                    // `next` is not exclusively ours — either it's reached from other
+                    // `next` is not exclusively ours - either it's reached from other
                     // paths or it's owned by an enclosing structure. Emit an explicit
                     // `Jump(CodeBranch)` so the owned-children hoist or `insert_breaks`
                     // can see and rewrite it. Without this, the branch lives only in the
@@ -1127,10 +1314,11 @@ fn structure_code_node(
                 None => {}
             }
 
-            // Owned-children hoist: same shape as `structure_acyclic_region`'s. A Code
-            // node's `ichildren` is typically `{}` or `{next}`, so this is usually empty;
-            // we run it for symmetry and so any future CFG with a Code node dominating
-            // more than its `next` still gets a consistent placement.
+            // Owned-children hoist: same shape as `structure_acyclic_region`'s - place any
+            // remaining `ichildren` as siblings. In practice a Code node's `ichildren` is
+            // `{}` or `{next}`, so this loop is usually empty; we run it for symmetry and so
+            // any future CFG with a Code node dominating more than its `next` still gets a
+            // consistent placement.
             let mut orphans: Vec<NodeIndex> = ichildren
                 .iter()
                 .copied()
@@ -1206,13 +1394,13 @@ fn flatten_sequence(s: &mut D::Structured) {
             }
             *items = flat;
         }
-        DS::IfElse(_, conseq, alt) => {
+        DS::CondIf(_, conseq, alt) => {
             flatten_sequence(conseq);
             if let Some(alt_inner) = alt.as_mut().as_mut() {
                 flatten_sequence(alt_inner);
             }
             // `arm_for` always returns *some* body, so an alt that elided away ends up as
-            // an empty Seq; later refinements/printers treat `IfElse(_, _, None)` as the
+            // an empty Seq; later refinements/printers treat `CondIf(_, _, None)` as the
             // canonical "no-else" shape.
             if matches!(alt.as_ref().as_ref(), Some(DS::Seq(items)) if items.is_empty()) {
                 **alt = None;

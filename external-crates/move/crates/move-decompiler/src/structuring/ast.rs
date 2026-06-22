@@ -47,7 +47,7 @@ pub enum GotoSource {
     /// loop, or `generate_output` lowers to `Unstructured`.
     ArmOutsideSubtree,
     /// Jump emitted by `structure_code_node` when the Code block's `next` isn't its
-    /// dom-tree child — the join is owned by an enclosing scope. Without this explicit
+    /// dom-tree child - the join is owned by an enclosing scope. Without this explicit
     /// Jump the branch would live only in the bytecode terminator, invisible to elision.
     CodeBranch,
     /// JumpIf emitted at a latch node by `structure_latch_node`.
@@ -59,6 +59,10 @@ pub enum GotoSource {
     SelfLoop,
     /// Escape Jump synthesized in `insert_breaks` when a JumpIf has one Latch arm.
     EscapeJumpIf,
+    /// Jump emitted by the reaching-condition structurer at a region-exit edge - either the
+    /// loop-body back edge (target == loop_head, rewritten to `Continue` by `insert_breaks`)
+    /// or a break-target edge (target outside the loop, rewritten to `Break`).
+    ReachingExit,
 }
 
 impl GotoSource {
@@ -72,24 +76,35 @@ impl GotoSource {
             GotoSource::LatchCode => "LC",
             GotoSource::SelfLoop => "SL",
             GotoSource::EscapeJumpIf => "EJI",
+            GotoSource::ReachingExit => "RE",
         }
     }
 }
 
 #[derive(Debug, Clone)]
 pub enum Structured {
-    /// `break 'label;` — targets the labeled enclosing Loop. Structuring always knows which
+    /// `break 'label;` - targets the labeled enclosing Loop. Structuring always knows which
     /// loop a break targets (the loop being processed), so this is unconditional `Label`. The
     /// `Option`al/unlabeled form lives in `crate::ast::Exp` after `strip_loop_labels` runs.
     Break(Label),
-    /// `continue 'label;` — see `Break`.
+    /// `continue 'label;` - see `Break`.
     Continue(Label),
     Block(Code),
     /// `'label: loop { ... }`. The label is the loop_head NodeIndex; it disambiguates
     /// labeled `Break`/`Continue` from inner loops that target this one.
     Loop(Label, Box<Structured>),
     Seq(Vec<Structured>),
-    IfElse(Code, Box<Structured>, Box<Option<Structured>>),
+    /// An `if`/`else` whose guard is a `Formula` over branch-condition atoms (block ids).
+    /// `Formula::Atom(code)` is the degenerate single-block case (the dom-tree structurer's
+    /// product); compound `And`/`Or`/`Not` formulas come from the reaching-condition acyclic
+    /// structurer recovering a guarded forward skip without a goto. Lowered to `Exp::IfElse`
+    /// by substituting each atom with its block's condition expression and threading
+    /// `&&`/`||`/`!` through.
+    CondIf(
+        crate::structuring::predicates::Formula,
+        Box<Structured>,
+        Box<Option<Structured>>,
+    ),
     Switch(
         Code,
         /* enum */ (ModuleId<Symbol>, Symbol),
@@ -141,6 +156,52 @@ impl Structured {
     pub fn to_test_string(&self) -> String {
         format!("{}", self)
     }
+
+    /// `Block(codes[0])` if `codes.len() == 1`; otherwise a `Seq` of `Block`s.
+    pub fn blocks_seq(codes: &[Code]) -> Structured {
+        if codes.len() == 1 {
+            Structured::Block(codes[0])
+        } else {
+            Structured::Seq(codes.iter().map(|c| Structured::Block(*c)).collect())
+        }
+    }
+
+    /// `Jump(GotoSource::ReachingExit, target)`.
+    pub fn exit_jump(target: NodeIndex) -> Structured {
+        Structured::Jump(GotoSource::ReachingExit, target)
+    }
+
+    /// Concatenate two structured forms, flattening any `Seq`s into the result so we don't
+    /// accumulate `Seq(Seq(...))` nesting.
+    pub fn seq(head: Structured, tail: Structured) -> Structured {
+        let mut items = Vec::new();
+        let mut push = |s: Structured| match s {
+            Structured::Seq(v) => items.extend(v),
+            other => items.push(other),
+        };
+        push(head);
+        push(tail);
+        Self::seq_or_singleton(items)
+    }
+
+    /// Empty input -> `Seq([])`; single-item input -> that item bare; otherwise -> `Seq`.
+    /// Avoids the `Seq([x])` shape that downstream refinements would just unwrap anyway.
+    pub fn seq_or_singleton(mut items: Vec<Structured>) -> Structured {
+        match items.len() {
+            0 => Structured::Seq(vec![]),
+            1 => items.pop().unwrap(),
+            _ => Structured::Seq(items),
+        }
+    }
+
+    /// `None` if `self` is an empty `Seq`; otherwise `Some(self)`. Useful for `IfElse` else
+    /// arms that should be elided rather than rendered as `else { }`.
+    pub fn non_empty(self) -> Option<Structured> {
+        match &self {
+            Structured::Seq(v) if v.is_empty() => None,
+            _ => Some(self),
+        }
+    }
 }
 
 // -------------------------------------------------------------------------------------------------
@@ -173,9 +234,14 @@ impl std::fmt::Display for Structured {
                     indent(f, level)?;
                     writeln!(f, "}}")
                 }
-                Structured::IfElse(cond, then_branch, else_branch) => {
+                Structured::CondIf(cond, then_branch, else_branch) => {
                     indent(f, level)?;
-                    writeln!(f, "if ({:?}) {{", cond)?;
+                    // Single-atom guard renders as bare block id; compound formulas render
+                    // inside `<...>` so debug output stays scannable.
+                    match cond.as_cond_atom() {
+                        Some(n) => writeln!(f, "if ({}) {{", n.index())?,
+                        None => writeln!(f, "if <{cond}> {{")?,
+                    }
                     fmt_structured(then_branch, f, level + 1)?;
                     indent(f, level)?;
                     if let Some(else_branch) = &**else_branch {

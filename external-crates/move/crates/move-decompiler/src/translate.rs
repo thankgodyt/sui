@@ -251,7 +251,8 @@ fn function<S: SourceKind>(
         print_heading("input");
         println!("{input:?}");
     }
-    let (structured, unstructured_blocks) = crate::structuring::structure(config, input, entry);
+    let (structured, unstructured_blocks) =
+        crate::structuring::structure(config, input, entry, &terms);
     if config.debug_print.structured {
         print_heading("structured");
         println!("{}", structured.to_test_string());
@@ -314,8 +315,8 @@ fn make_input(
             None
         };
         // Per-block: the block's first StoreLoc of each local emits `let X = e`, the rest
-        // `X = e`. Cross-block coordination — hoisting `let X;` out of arm scopes when X is
-        // shared with siblings or seen by later items — happens later in `hoist_declarations`.
+        // `X = e`. Cross-block coordination - hoisting `let X;` out of arm scopes when X is
+        // shared with siblings or seen by later items - happens later in `hoist_declarations`.
         let mut let_binds: HashSet<SB::RegId> = HashSet::new();
         let blk_terms = generate_term_block(block, &mut let_binds);
         let blk_input = extract_input(block, next_block_label);
@@ -585,16 +586,25 @@ fn generate_output(mut terms: BTreeMap<D::Label, Out::Exp>, structured: D::Struc
                 .collect();
             Out::Exp::Seq(items)
         }
-        D::Structured::IfElse(lbl, conseq, alt) => {
-            let term = terms.remove(&(lbl as u32).into()).unwrap();
-            // TODO create helper function to extract last exp from term that works with whatever Exp, not just Seq
-            let Exp::Seq(mut seq) = term else {
-                panic!("A seq espected")
-            };
-            // When a cond block has list of exp before the jump, we need to pop the conditional statement and
-            let (cond, mut exps) = (seq.pop().unwrap(), seq);
-            // Drop an alt that collapsed to an empty Seq (typically from `LatchKind::InLoop`
-            // in `insert_breaks`); otherwise the output renders with empty `else { }` braces.
+        D::Structured::CondIf(formula, conseq, alt) => {
+            // Hoist each contributing condition block's term as setup. Each block ends in
+            // `let __c{n} = <test>` (see `term_reconstruction`'s `JumpIf` arm), so the let
+            // binding lands directly before the `if (__c{n})` we synthesize from
+            // `formula.to_exp()`. The single-atom case becomes `Seq(let __c{n} = e; if
+            // (__c{n}) ...)`; the `collapse_let_usage` refinement later folds the unique
+            // single-use read at the if's head position back into `if (e) ...` when nothing
+            // else references `__c{n}`. Compound formulas (recovered booleans from the
+            // diamond fold) keep the lets and produce `if (__c{i} || __c{j}) ...`,
+            // single-evaluation and side-effect-honest.
+            let mut setups: Vec<Exp> = Vec::new();
+            for block_id in formula.cond_atoms() {
+                let term = terms.remove(&block_id).unwrap();
+                match term {
+                    Exp::Seq(seq) => setups.extend(seq),
+                    other => setups.push(other),
+                }
+            }
+            let cond = formula.to_exp();
             let alt_exp = alt.and_then(|a| {
                 let e = generate_output(terms.clone(), a);
                 match &e {
@@ -602,12 +612,19 @@ fn generate_output(mut terms: BTreeMap<D::Label, Out::Exp>, structured: D::Struc
                     _ => Some(e),
                 }
             });
-            exps.push(Out::Exp::IfElse(
+            setups.push(Out::Exp::IfElse(
                 Box::new(cond),
                 Box::new(generate_output(terms.clone(), *conseq)),
                 Box::new(alt_exp),
             ));
-            Out::Exp::Block(lbl, Box::new(Out::Exp::Seq(exps)))
+            // Single-atom case is the migrated `IfElse(Code, ...)`. Wrap in a labeled `Block`
+            // anchored at the condition block's label so any `Break(Some(lbl))` targeting it
+            // (synthesized upstream by the structurer) still has its target. Compound formulas
+            // come from the reaching structurer where no `Break` targets the synthesized guard.
+            match formula.as_cond_atom() {
+                Some(n) => Out::Exp::Block(n.index() as u64, Box::new(Out::Exp::Seq(setups))),
+                None => Out::Exp::Seq(setups),
+            }
         }
         D::Structured::Switch(lbl, enum_, cases) => {
             let term = terms.remove(&(lbl as u32).into()).unwrap();

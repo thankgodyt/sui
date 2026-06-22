@@ -8,10 +8,10 @@ use petgraph::{
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct DominatorTree(Node);
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Node {
     value: NodeIndex,
     children: Vec<Node>,
@@ -63,12 +63,6 @@ impl DominatorTree {
         }
 
         panic!("Not found")
-    }
-
-    /// True iff `ancestor` dominates `descendant`, i.e. every CFG path from the dom-tree's
-    /// root to `descendant` goes through `ancestor`. A node dominates itself.
-    pub fn dominates(&self, ancestor: NodeIndex, descendant: NodeIndex) -> bool {
-        ancestor == descendant || self.get(ancestor).all_children().any(|n| n == descendant)
     }
 }
 
