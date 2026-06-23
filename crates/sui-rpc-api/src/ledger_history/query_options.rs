@@ -362,10 +362,10 @@ impl CheckpointRange {
 
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct CursorToken {
-    query_type: QueryType,
-    kind: CursorKind,
-    checkpoint: u64,
-    position: u64,
+    pub query_type: QueryType,
+    pub kind: CursorKind,
+    pub checkpoint: u64,
+    pub position: u64,
 }
 
 impl CursorToken {
