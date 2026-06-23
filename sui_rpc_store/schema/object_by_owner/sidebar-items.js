@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["NAME"],"enum":["OwnerKind"],"fn":["options","store"],"struct":["AddressOwnerPrefix","AddressOwnerTypePrefix","Key","ObjectOwnerPrefix"],"type":["Value"]};
