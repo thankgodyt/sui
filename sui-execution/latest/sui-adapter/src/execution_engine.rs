@@ -9,7 +9,7 @@ mod checked {
     use crate::adapter::new_move_runtime;
     use crate::execution_mode::{self, ExecutionMode};
     use crate::execution_value::SuiResolver;
-    use crate::gas_charger::{PaymentKind, PaymentMethod};
+    use crate::gas_charger::{PaymentKind, PaymentLocation, PaymentMethod};
     use move_binary_format::CompiledModule;
     use move_trace_format::format::MoveTraceBuilder;
     use move_vm_runtime::runtime::MoveRuntime;
@@ -321,7 +321,7 @@ mod checked {
             let execution_error: Mode::Error =
                 ExecutionError::from_kind(ExecutionErrorKind::InsufficientFundsForWithdraw).into();
             let status = ExecutionStatus::new_failure(execution_error.to_execution_failure());
-            let mut gas_meter = GasCharger::new(
+            let gas_meter = GasCharger::new(
                 transaction_digest,
                 PaymentKind::gasless(),
                 gas_status,
@@ -329,13 +329,19 @@ mod checked {
                 protocol_config,
             );
 
+            let gas_coin = gas_meter
+                .gas_payment_amount()
+                .and_then(|gp| match gp.location {
+                    PaymentLocation::Coin(coin_id) => Some(coin_id),
+                    PaymentLocation::AddressBalance(_) => None,
+                });
             let (inner, effects) = temporary_store.into_effects(
                 shared_object_refs,
                 &transaction_digest,
                 transaction_dependencies,
                 GasCostSummary::default(),
                 status,
-                &mut gas_meter,
+                gas_coin,
                 *epoch_id,
             );
 
@@ -450,13 +456,19 @@ mod checked {
                 .unwrap()
         } // else, in dev inspect mode and anything goes--don't check
 
+        let gas_coin = gas_charger
+            .gas_payment_amount()
+            .and_then(|gp| match gp.location {
+                PaymentLocation::Coin(coin_id) => Some(coin_id),
+                PaymentLocation::AddressBalance(_) => None,
+            });
         let (inner, effects) = temporary_store.into_effects(
             shared_object_refs,
             &transaction_digest,
             transaction_dependencies,
             gas_cost_summary,
             status,
-            &mut gas_charger,
+            gas_coin,
             *epoch_id,
         );
 
