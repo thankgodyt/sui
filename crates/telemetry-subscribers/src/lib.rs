@@ -337,21 +337,18 @@ fn get_output(log_file: Option<String>) -> (NonBlocking, WorkerGuard) {
     }
 }
 
-/// Open a per-target log file (`RUST_LOG_TARGETS`), pre-creating its parent directory so a
-/// bad path degrades to the normal output stream instead of panicking `init()`. Returns
-/// `None` (after a warning to stderr) when the directory cannot be created.
-fn open_target_file(path: &str) -> Option<(NonBlocking, WorkerGuard)> {
+/// Open a per-target log file (`RUST_LOG_TARGETS`), pre-creating its parent directory.
+/// Panics `init()` if the directory cannot be created, rather than silently routing the
+/// target to the normal output stream.
+fn open_target_file(path: &str) -> (NonBlocking, WorkerGuard) {
     if let Some(parent) = std::path::Path::new(path).parent()
         && !parent.as_os_str().is_empty()
-        && let Err(e) = std::fs::create_dir_all(parent)
     {
-        eprintln!(
-            "telemetry: cannot create directory for RUST_LOG_TARGETS file {path:?}: {e}; \
-             routing this target to the normal output stream instead"
-        );
-        return None;
+        std::fs::create_dir_all(parent).unwrap_or_else(|e| {
+            panic!("telemetry: cannot create directory for RUST_LOG_TARGETS file {path:?}: {e}")
+        });
     }
-    Some(get_output(Some(path.to_owned())))
+    get_output(Some(path.to_owned()))
 }
 
 // NOTE: this function is copied from tracing's panic_hook example
@@ -430,7 +427,7 @@ fn target_matches(prefixes: &[String], target: &str) -> bool {
 ///
 /// Targets are matched by prefix (like `RUST_LOG`), so list disjoint targets — if two
 /// entries share a prefix, the more general one's format/sink wins for the overlap. A
-/// `@file`'s directory is created if missing; an uncreatable path falls back to the stream.
+/// `@file`'s directory is created if missing; an uncreatable path panics `init()`.
 fn parse_log_targets(spec: &str) -> Vec<LogTarget> {
     spec.split(',')
         .map(str::trim)
@@ -813,13 +810,11 @@ impl TelemetryConfig {
                 layers.push(fmt_layer);
 
                 // One non-blocking writer per unique file, shared by that file's layers.
-                // A file that cannot be opened is skipped here; its targets fall back to
-                // the normal stream in the layer loop below.
+                // `open_target_file` panics if a file's directory cannot be created.
                 let mut file_writers: HashMap<String, NonBlocking> = HashMap::new();
                 for path in config.log_targets.iter().filter_map(|t| t.file.as_ref()) {
-                    if !file_writers.contains_key(path)
-                        && let Some((writer, guard)) = open_target_file(path)
-                    {
+                    if !file_writers.contains_key(path) {
+                        let (writer, guard) = open_target_file(path);
                         file_writers.insert(path.clone(), writer);
                         file_guards.push(guard);
                     }
@@ -832,7 +827,8 @@ impl TelemetryConfig {
                         continue;
                     }
                     let writer = match &log_target.file {
-                        // Falls back to the stream if the file could not be opened above.
+                        // Every file path was opened (or panicked) in the loop above, so the
+                        // writer is guaranteed present; the default is unreachable.
                         Some(path) => file_writers
                             .get(path)
                             .cloned()
@@ -1151,5 +1147,13 @@ mod tests {
         // Empty / whitespace-only entries are ignored.
         assert!(parse_log_targets("").is_empty());
         assert!(parse_log_targets("  ,  , ").is_empty());
+    }
+
+    #[test]
+    #[should_panic(expected = "cannot create directory for RUST_LOG_TARGETS file")]
+    fn open_target_file_panics_on_uncreatable_dir() {
+        // `/dev/null` is not a directory, so create_dir_all under it fails deterministically —
+        // a bad RUST_LOG_TARGETS file path must hard-fail init rather than silently degrade.
+        let _ = open_target_file("/dev/null/x/test.log");
     }
 }
