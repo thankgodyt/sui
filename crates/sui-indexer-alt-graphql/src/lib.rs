@@ -79,6 +79,8 @@ const GRAPHQL_SUBSCRIPTIONS_PATH: &str = "/graphql/subscriptions";
 const HEALTH_PATH: &str = "/graphql/health";
 
 mod api;
+pub use api::scalars::cursor::JsonCursor;
+pub use api::types::checkpoint::CCheckpoint;
 pub mod args;
 pub mod config;
 mod error;
