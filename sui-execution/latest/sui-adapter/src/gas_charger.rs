@@ -11,7 +11,9 @@ pub mod checked {
     use crate::temporary_store::TemporaryStore;
     use either::Either;
     use indexmap::IndexMap;
+    use move_core_types::language_storage::TypeTag;
     use mysten_common::assert_reachable;
+    use std::collections::BTreeMap;
     use sui_protocol_config::ProtocolConfig;
     use sui_types::deny_list_v2::CONFIG_SETTING_DYNAMIC_FIELD_SIZE_FOR_GAS;
     use sui_types::digests::TransactionDigest;
@@ -50,9 +52,19 @@ pub mod checked {
     #[derive(Debug)]
     enum PaymentMetadata {
         Unmetered,
-        Gasless,
+        Gasless(GaslessMetadata),
         /// Contains the list of payments (coins and address balances) and additional metadata
         Smash(SmashMetadata),
+    }
+
+    /// Payment-source metadata for a gasless (metered-but-free) transaction.
+    /// Holds the per-`(owner, token type)` withdrawal reservations declared by the PTB's
+    /// `FundsWithdrawal` inputs, the only extra state `check_gasless_execution_requirements`
+    /// needs. Constant for the transaction's lifetime, so it lives here rather than being
+    /// threaded through the charging pipeline.
+    #[derive(Debug)]
+    struct GaslessMetadata {
+        withdrawal_reservations: BTreeMap<(SuiAddress, TypeTag), u64>,
     }
 
     /// State produced by smashing multiple gas payment sources into one.
@@ -86,7 +98,9 @@ pub mod checked {
     #[derive(Debug)]
     enum PaymentKind_ {
         Unmetered,
-        Gasless,
+        /// Carries the PTB's per-`(owner, token type)` withdrawal reservations, stored into
+        /// `GaslessMetadata` at construction.
+        Gasless(BTreeMap<(SuiAddress, TypeTag), u64>),
         /// A non-empty map of gas coins or address balance withdrawals, keyed by location.
         /// The first entry is the smash target; all others are smashed into it.
         Smash(IndexMap<PaymentLocation, PaymentMethod>),
@@ -132,7 +146,11 @@ pub mod checked {
             let gas_model_version = protocol_config.gas_model_version();
             let payment = match payment_kind.0 {
                 PaymentKind_::Unmetered => PaymentMetadata::Unmetered,
-                PaymentKind_::Gasless => PaymentMetadata::Gasless,
+                PaymentKind_::Gasless(withdrawal_reservations) => {
+                    PaymentMetadata::Gasless(GaslessMetadata {
+                        withdrawal_reservations,
+                    })
+                }
                 PaymentKind_::Smash(mut payment_methods) => {
                     let (_, smash_target) = payment_methods.shift_remove_index(0).unwrap();
                     let mut metadata = SmashMetadata {
@@ -167,7 +185,7 @@ pub mod checked {
         //       Explore way to remove it.
         pub(crate) fn used_coins(&self) -> impl Iterator<Item = &'_ ObjectRef> {
             match &self.payment {
-                PaymentMetadata::Unmetered | PaymentMetadata::Gasless => {
+                PaymentMetadata::Unmetered | PaymentMetadata::Gasless(_) => {
                     Either::Left(std::iter::empty())
                 }
                 PaymentMetadata::Smash(metadata) => Either::Right(metadata.used_coins()),
@@ -195,7 +213,7 @@ pub mod checked {
         /// is used.
         pub fn gas_payment_amount(&self) -> Option<GasPayment> {
             match &self.payment {
-                PaymentMetadata::Unmetered | PaymentMetadata::Gasless => None,
+                PaymentMetadata::Unmetered | PaymentMetadata::Gasless(_) => None,
                 PaymentMetadata::Smash(metadata) => Some(GasPayment {
                     location: metadata.smash_target.location(),
                     amount: metadata.total_smashed,
@@ -205,7 +223,7 @@ pub mod checked {
 
         pub(crate) fn gas_payment_location(&self) -> Option<PaymentLocation> {
             match &self.payment {
-                PaymentMetadata::Unmetered | PaymentMetadata::Gasless => None,
+                PaymentMetadata::Unmetered | PaymentMetadata::Gasless(_) => None,
                 PaymentMetadata::Smash(metadata) => Some(metadata.gas_charge_location),
             }
         }
@@ -261,7 +279,7 @@ pub mod checked {
         // are correct.
         fn smash_gas(&mut self, temporary_store: &mut TemporaryStore<'_>) {
             match &mut self.payment {
-                PaymentMetadata::Unmetered | PaymentMetadata::Gasless => (),
+                PaymentMetadata::Unmetered | PaymentMetadata::Gasless(_) => (),
                 PaymentMetadata::Smash(smash_metadata) => {
                     smash_metadata.smash_gas(&self.tx_digest, temporary_store);
                 }
@@ -290,6 +308,24 @@ pub mod checked {
             self.gas_status.charge_publish_package(size)
         }
 
+        /// Iterate the transaction's inputs and charge `storage_read` for each
+        /// (system packages excepted). Charges go straight into the Move VM meter;
+        /// `summary()` derives `computation_cost` from the meter live, so after
+        /// this returns (Ok or Err) the running summary already reflects the
+        /// input charges.
+        pub fn charge_input_objects(
+            &mut self,
+            temporary_store: &TemporaryStore<'_>,
+        ) -> Result<(), ExecutionError> {
+            temporary_store
+                .objects()
+                .iter()
+                // don't charge for loading Sui Framework or Move stdlib
+                .filter(|(id, _)| !is_system_package(**id))
+                .map(|(_, obj)| obj.object_size_for_gas_metering())
+                .try_for_each(|size| self.gas_status.charge_storage_read(size))
+        }
+
         pub fn charge_coin_transfers(
             &mut self,
             protocol_config: &ProtocolConfig,
@@ -308,12 +344,208 @@ pub mod checked {
             self.gas_status.charge_storage_read(owner_cost)
         }
 
-        /// Resets any mutations, deletions, and events recorded in the store, as well as any storage costs and
-        /// rebates, then Re-runs gas smashing. Effects on store are now as if we were about to begin execution
+        /// Resets the temporary store and gas tracking to a clean post-input state:
+        /// drops all writes, clears storage costs/rebates, re-smashes gas, and re-touches
+        /// all mutable input objects for version bumping. After this returns, the store
+        /// contains gas coin + active input objects (no execution outputs), and the gas
+        /// status's storage_cost / storage_rebate are zeroed.
+        /// Restore the temporary store and gas state to the post-input shape:
+        /// drop all execution writes, clear `per_object_storage`, re-apply the
+        /// gas-coin smash (since `drop_writes` cleared it), and re-touch
+        /// mutable inputs so their versions still bump even on the err path.
+        /// Used by both the legacy storage-OOG fallback and the v15+ err-path
+        /// handler in execution_engine.
         pub fn reset(&mut self, temporary_store: &mut TemporaryStore<'_>) {
             temporary_store.drop_writes();
             self.gas_status.reset_storage_cost_and_rebate();
             self.smash_gas(temporary_store);
+            temporary_store.ensure_active_inputs_mutated();
+        }
+
+        /// Called at the tail of `execute_ptb` (so after `charge_input_objects`
+        /// succeeded). Inspects `result` for a Move abort, then delegates to
+        /// `bucketize_computation` which fixes the effective gas price on
+        /// `SuiGasStatus` (lowered to the abort-tx cap on a Move abort) and
+        /// signals OOG if the bucketed-and-priced computation alone exceeds
+        /// the budget. Merges any rounding failure with `result` using
+        /// earliest-error-wins:
+        ///   - `Ok(v)` + round Ok    → `Ok(v)`
+        ///   - `Ok(v)` + round Err   → `Err(round_err)`
+        ///   - `Err(e)` + round any  → `Err(e)` (round error discarded)
+        ///
+        /// Runs regardless of whether `execution_loop` returned Ok or Err so
+        /// the abort flag is captured. Skipped (returns the input `result`
+        /// unchanged) for unmetered transactions.
+        pub fn round_computation<T, E: ExecutionErrorTrait>(
+            &mut self,
+            result: Result<T, E>,
+        ) -> Result<T, E> {
+            debug_assert!(self.gas_status.storage_rebate() == 0);
+            debug_assert!(self.gas_status.storage_gas_units() == 0);
+
+            if matches!(&self.payment, PaymentMetadata::Unmetered) {
+                return result;
+            }
+            let is_move_abort = matches!(
+                result.as_ref().err().map(|e| e.kind()),
+                Some(sui_types::execution_status::ExecutionErrorKind::MoveAbort(
+                    ..
+                ))
+            );
+            let round_res = self.gas_status.bucketize_computation(Some(is_move_abort));
+            match result {
+                Ok(v) => round_res.map(|_| v).map_err(Into::into),
+                Err(e) => Err(e),
+            }
+        }
+
+        /// Collect storage costs and rebates against the current `temporary_store`
+        /// writes, populate `per_object_storage`, then verify the storage fits in
+        /// the remaining budget. For gasless transactions, validates execution
+        /// requirements first (must run before `ensure_active_inputs_mutated`
+        /// would add objects to written_objects). Returns Ok if storage fits,
+        /// Err(InsufficientGas) otherwise. Does NOT retry or reset on failure
+        /// (the caller handles that) and does NOT apply payment (`charge` does).
+        pub fn charge_storage(
+            &mut self,
+            temporary_store: &mut TemporaryStore<'_>,
+        ) -> Result<(), ExecutionError> {
+            match &self.payment {
+                PaymentMetadata::Unmetered => {
+                    temporary_store.ensure_active_inputs_mutated();
+                    temporary_store.collect_storage_and_rebate(self);
+                    Ok(())
+                }
+                PaymentMetadata::Gasless(meta) => {
+                    if let Err(msg) = temporary_store
+                        .check_gasless_execution_requirements(Some(&meta.withdrawal_reservations))
+                    {
+                        return Err(ExecutionError::new_with_source(
+                            sui_types::execution_status::ExecutionErrorKind::InsufficientGas,
+                            msg,
+                        ));
+                    }
+                    temporary_store.ensure_active_inputs_mutated();
+                    temporary_store.collect_storage_and_rebate(self);
+                    Ok(())
+                }
+                PaymentMetadata::Smash(_) => {
+                    temporary_store.ensure_active_inputs_mutated();
+                    temporary_store.collect_storage_and_rebate(self);
+                    self.gas_status.charge_storage_and_rebate()
+                }
+            }
+        }
+
+        /// Apply the final gas charge derived from the current `SuiGasStatus`.
+        /// Behaviour by payment kind:
+        ///   - `Unmetered`: parks any unmetered (system-tx) storage rebate into
+        ///     0x5 for conservation, then returns a default (zero) summary, no payment.
+        ///   - `Gasless` on err: returns a default summary (no charge).
+        ///   - `Gasless` on Ok: net cost is the absorbed storage rebate.
+        ///   - `Smash`: deducts `net_gas_usage` from the gas coin or emits an
+        ///     `AccumulatorEvent` against the payer's address balance.
+        ///
+        /// Reads `metadata.gas_charge_location` directly at apply time — no
+        /// snapshot is taken before the err-path rewind. This is the structural
+        /// fix for SUIPR-753: `reset_writes` (in execution_engine) runs before
+        /// `charge`, so any override installed during execution (e.g. by
+        /// `coin::send_funds`) is undone on the err path before we read here.
+        pub fn charge<T, E: ExecutionErrorTrait>(
+            &mut self,
+            temporary_store: &mut TemporaryStore<'_>,
+            execution_result: &Result<T, E>,
+        ) -> GasCostSummary {
+            match &self.payment {
+                PaymentMetadata::Unmetered => {
+                    // Park any unmetered (system-tx) storage rebate into 0x5 so SUI is not
+                    // dropped. Only unmetered payment ever accumulates this; runs once here on
+                    // the final settled store.
+                    let unmetered_storage_rebate = self.gas_status.unmetered_storage_rebate();
+                    temporary_store.conserve_unmetered_storage_rebate(unmetered_storage_rebate);
+                    GasCostSummary::default()
+                }
+                PaymentMetadata::Gasless(_) => {
+                    if execution_result.is_err() {
+                        return GasCostSummary::default();
+                    }
+                    let cost_summary = self.gas_status.summary();
+                    let storage_cost = cost_summary.storage_cost;
+                    assert!(
+                        storage_cost == 0,
+                        "Gasless transaction must not incur storage cost, got {storage_cost}"
+                    );
+                    let sender_rebate = cost_summary.storage_rebate;
+                    GasCostSummary {
+                        computation_cost: sender_rebate,
+                        storage_cost: 0,
+                        storage_rebate: sender_rebate,
+                        non_refundable_storage_fee: cost_summary.non_refundable_storage_fee,
+                    }
+                }
+                PaymentMetadata::Smash(metadata) => {
+                    if execution_result
+                        .as_ref()
+                        .err()
+                        .map(|err| {
+                            matches!(
+                                err.kind(),
+                                sui_types::execution_status::ExecutionErrorKind::InsufficientFundsForWithdraw
+                            )
+                        })
+                        .unwrap_or(false)
+                        && matches!(
+                            metadata.gas_charge_location,
+                            PaymentLocation::AddressBalance(_)
+                        )
+                    {
+                        return GasCostSummary::default();
+                    }
+                    if let PaymentLocation::Coin(_) = metadata.gas_charge_location {
+                        #[skip_checked_arithmetic]
+                        trace!(target: "replay_gas_info", "Gas smashing has occurred for this transaction");
+                    }
+                    let cost_summary = self.gas_status.summary();
+                    self.apply_payment(temporary_store, cost_summary, metadata.gas_charge_location)
+                }
+            }
+        }
+
+        /// Apply the gas charge to the payment source.
+        /// For coin payments, deducts net gas usage from the gas coin.
+        /// For address balance payments, emits an accumulator event.
+        fn apply_payment(
+            &mut self,
+            temporary_store: &mut TemporaryStore<'_>,
+            cost_summary: GasCostSummary,
+            gas_payment_location: PaymentLocation,
+        ) -> GasCostSummary {
+            let net_change = cost_summary.net_gas_usage();
+            match gas_payment_location {
+                PaymentLocation::AddressBalance(payer_address) => {
+                    if net_change != 0 {
+                        let balance_type = sui_types::balance::Balance::type_tag(
+                            sui_types::gas_coin::GAS::type_tag(),
+                        );
+                        let event = AccumulatorEvent::from_balance_change(
+                            payer_address,
+                            balance_type,
+                            net_change.checked_neg().unwrap(),
+                        )
+                        .expect("Failed to create accumulator event for gas charging");
+                        temporary_store.add_accumulator_event(event);
+                    }
+                }
+                PaymentLocation::Coin(gas_object_id) => {
+                    let mut gas_object =
+                        temporary_store.read_object(&gas_object_id).unwrap().clone();
+                    deduct_gas(&mut gas_object, net_change);
+                    #[skip_checked_arithmetic]
+                    trace!(net_change, gas_obj_id =? gas_object.id(), gas_obj_ver =? gas_object.version(), "Updated gas object");
+                    temporary_store.mutate_new_or_input_object(gas_object);
+                }
+            }
+            cost_summary
         }
 
         // === legacy methods below — see `mod legacy` for the full bodies ===
@@ -436,7 +668,7 @@ pub mod checked {
                 let Some(gas_payment_location) = gas_payment_location else {
                     // Gasless: sender pays nothing.
                     assert!(
-                        matches!(self.payment, PaymentMetadata::Gasless),
+                        matches!(self.payment, PaymentMetadata::Gasless(_)),
                         "Only gasless transactions should reach this point without a payment location"
                     );
                     if execution_result.is_err() {
@@ -700,8 +932,8 @@ pub mod checked {
             Self(PaymentKind_::Unmetered)
         }
 
-        pub fn gasless() -> Self {
-            Self(PaymentKind_::Gasless)
+        pub fn gasless(withdrawal_reservations: BTreeMap<(SuiAddress, TypeTag), u64>) -> Self {
+            Self(PaymentKind_::Gasless(withdrawal_reservations))
         }
 
         pub fn smash(payment_methods: Vec<PaymentMethod>) -> Option<Self> {
