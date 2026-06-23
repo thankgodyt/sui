@@ -15,6 +15,7 @@ use opentelemetry_sdk::{
     trace::{BatchSpanProcessor, ShouldSample, TracerProvider},
 };
 use span_latency_prom::PrometheusSpanLatencyLayer;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Duration;
 use std::{
@@ -30,6 +31,7 @@ use tracing_appender::non_blocking::{NonBlocking, WorkerGuard};
 use tracing_error::ErrorLayer;
 use tracing_subscriber::{
     EnvFilter, Layer, Registry, filter,
+    filter::FilterExt,
     fmt::{self, format::Pretty},
     layer::SubscriberExt,
     reload,
@@ -123,9 +125,31 @@ impl<S: tracing::Subscriber> Layer<S> for GlobalLevelFilter {
 /// Alias for a type-erased error type.
 pub type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;
 
+/// Output format for a per-target log route (see [`TelemetryConfig::log_targets`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum LogFormat {
+    /// Newline-delimited JSON.
+    Json,
+    /// Human-readable text — the same format as the normal console output. The default.
+    #[default]
+    Text,
+}
+
+/// A per-target output route: emit `target`'s logs in `format`, to `file` (or the
+/// normal output stream when `file` is `None`). Configured via the `RUST_LOG_TARGETS`
+/// env var, e.g. `graphql_request=json@/var/log/sui/graphql_request.log`.
+#[derive(Clone, Debug)]
+pub struct LogTarget {
+    pub target: String,
+    pub format: LogFormat,
+    /// Daily-rolling file (like `RUST_LOG_FILE`); `None` routes to the normal stream.
+    pub file: Option<String>,
+}
+
 /// Configuration for different logging/tracing options
 /// ===
 /// - json_log_output: Output JSON logs to stdout only.
+/// - log_targets: Per-target output routing (format and/or file) via RUST_LOG_TARGETS.
 /// - log_file: If defined, write output to a file starting with this name, ex app.log
 /// - log_level: error/warn/info/debug/trace, defaults to info
 #[derive(Default, Clone, Debug)]
@@ -155,6 +179,12 @@ pub struct TelemetryConfig {
     pub trace_target: Option<Vec<String>>,
     /// Print unadorned logs from the target on standard error if this is a tty
     pub user_info_target: Vec<String>,
+    /// Per-target output routing (the `RUST_LOG_TARGETS` env var). Each entry sends a
+    /// tracing target's logs to a chosen format (JSON or text) and/or a dedicated file,
+    /// while everything else stays on the normal human-readable stream. Emission is
+    /// still governed by the env filter (`RUST_LOG`); this only changes where/how the
+    /// matching targets are written. Ignored when `json_log_output` is set.
+    pub log_targets: Vec<LogTarget>,
     // Sets the subscriber created by this config to be the global default. Defaults to true if not set.
     pub set_global_default: bool,
     // Add error layer to capture trace spans. Defaults to false if not set.
@@ -167,6 +197,9 @@ pub struct TelemetryConfig {
 #[allow(dead_code)]
 pub struct TelemetryGuards {
     worker_guard: WorkerGuard,
+    /// Flush guards for any per-target log files (`RUST_LOG_TARGETS`). Held so the
+    /// background writer threads keep flushing until the guards are dropped.
+    file_guards: Vec<WorkerGuard>,
     provider: Option<TracerProvider>,
     subscriber: Option<DefaultGuard>,
 }
@@ -175,6 +208,7 @@ impl TelemetryGuards {
     fn new(
         config: TelemetryConfig,
         worker_guard: WorkerGuard,
+        file_guards: Vec<WorkerGuard>,
         provider: Option<TracerProvider>,
         subscriber: Option<DefaultGuard>,
     ) -> Self {
@@ -184,6 +218,7 @@ impl TelemetryGuards {
         }
         Self {
             worker_guard,
+            file_guards,
             provider,
             subscriber,
         }
@@ -302,6 +337,20 @@ fn get_output(log_file: Option<String>) -> (NonBlocking, WorkerGuard) {
     }
 }
 
+/// Open a per-target log file (`RUST_LOG_TARGETS`), pre-creating its parent directory.
+/// Panics `init()` if the directory cannot be created, rather than silently routing the
+/// target to the normal output stream.
+fn open_target_file(path: &str) -> (NonBlocking, WorkerGuard) {
+    if let Some(parent) = std::path::Path::new(path).parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).unwrap_or_else(|e| {
+            panic!("telemetry: cannot create directory for RUST_LOG_TARGETS file {path:?}: {e}")
+        });
+    }
+    get_output(Some(path.to_owned()))
+}
+
 // NOTE: this function is copied from tracing's panic_hook example
 fn set_panic_hook(crash_on_panic: bool) {
     let default_panic_handler = std::panic::take_hook();
@@ -361,6 +410,59 @@ pub fn get_global_telemetry_config() -> Option<TelemetryConfig> {
     global_config.clone()
 }
 
+/// True if `target` starts with one of `prefixes`. This is the raw-prefix rule that
+/// `Targets`/`EnvFilter` (and therefore `RUST_LOG`) use to match target directives, so
+/// e.g. `graphql` matches `graphql_request`. It must stay identical to the per-target
+/// include `Targets` filters: a routed event is then excluded from the human-readable
+/// layer exactly when it is emitted by its own layer, so each event appears once.
+fn target_matches(prefixes: &[String], target: &str) -> bool {
+    prefixes
+        .iter()
+        .any(|prefix| target.starts_with(prefix.as_str()))
+}
+
+/// Parse the `RUST_LOG_TARGETS` value: comma-separated `target[=format][@file]` entries.
+/// `format` is `text` (the default) or `json`; `@file` routes the target to that file
+/// (daily-rolling, like `RUST_LOG_FILE`) instead of the normal output stream.
+///
+/// Targets are matched by prefix (like `RUST_LOG`), so list disjoint targets — if two
+/// entries share a prefix, the more general one's format/sink wins for the overlap. A
+/// `@file`'s directory is created if missing; an uncreatable path panics `init()`.
+fn parse_log_targets(spec: &str) -> Vec<LogTarget> {
+    spec.split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .map(parse_log_target_entry)
+        .collect()
+}
+
+fn parse_log_target_entry(entry: &str) -> LogTarget {
+    // Split the file off first (on the first `@`, so file paths containing `=` are fine),
+    // then split the optional `=format` off the remaining `target` head.
+    let (head, file_part) = match entry.split_once('@') {
+        Some((head, file_part)) => (head.trim(), Some(file_part.trim())),
+        None => (entry.trim(), None),
+    };
+    let (target, format_part) = match head.split_once('=') {
+        Some((target, format_part)) => (target.trim(), Some(format_part.trim())),
+        None => (head, None),
+    };
+
+    // Default to text; only an explicit `json` selects JSON output. Anything else
+    // (including an unknown token) falls back to text rather than failing init.
+    let format = match format_part {
+        Some(f) if f.eq_ignore_ascii_case("json") => LogFormat::Json,
+        _ => LogFormat::Text,
+    };
+    let file = file_part.filter(|p| !p.is_empty()).map(|p| p.to_owned());
+
+    LogTarget {
+        target: target.to_owned(),
+        format,
+        file,
+    }
+}
+
 impl TelemetryConfig {
     pub fn new() -> Self {
         Self {
@@ -377,6 +479,7 @@ impl TelemetryConfig {
             sample_rate: 1.0,
             trace_target: None,
             user_info_target: Vec::new(),
+            log_targets: Vec::new(),
             set_global_default: true,
             enable_error_layer: false,
             enable_test_layer: false,
@@ -434,6 +537,20 @@ impl TelemetryConfig {
         self
     }
 
+    /// Adds a `RUST_LOG_TARGETS`-style routing rule: emit `target`'s logs in `format`
+    /// (JSON or text), to `file` (daily-rolling, like `RUST_LOG_FILE`) or the normal
+    /// output stream when `file` is `None`. Whether the target's events are emitted at
+    /// all is still governed by the env filter / `RUST_LOG`; this only changes where/how
+    /// they are written. No-op when JSON output is enabled globally (`with_json`).
+    pub fn with_log_target(mut self, target: &str, format: LogFormat, file: Option<&str>) -> Self {
+        self.log_targets.push(LogTarget {
+            target: target.to_owned(),
+            format,
+            file: file.map(|f| f.to_owned()),
+        });
+        self
+    }
+
     pub fn with_set_global_default(mut self, set_global_default: bool) -> Self {
         self.set_global_default = set_global_default;
         self
@@ -460,6 +577,10 @@ impl TelemetryConfig {
 
         if env::var("RUST_LOG_JSON").is_ok() {
             self.json_log_output = true;
+        }
+
+        if let Ok(spec) = env::var("RUST_LOG_TARGETS") {
+            self.log_targets = parse_log_targets(&spec);
         }
 
         if env::var("TOKIO_CONSOLE").is_ok() {
@@ -629,7 +750,14 @@ impl TelemetryConfig {
         }
 
         let (nb_output, worker_guard) = get_output(config.log_file.clone());
+        // Flush guards for any per-target files opened below; kept alive in TelemetryGuards.
+        let mut file_guards: Vec<WorkerGuard> = Vec::new();
         if config.json_log_output {
+            if !config.log_targets.is_empty() {
+                eprintln!(
+                    "telemetry: RUST_LOG_TARGETS is ignored because RUST_LOG_JSON (global JSON output) is set"
+                );
+            }
             // Output to file or to stderr in a newline-delimited JSON format
             let json_layer = fmt::layer()
                 .with_file(true)
@@ -640,14 +768,92 @@ impl TelemetryConfig {
                 .boxed();
             layers.push(json_layer);
         } else {
-            // Output to file or to stderr with ANSI colors
-            let fmt_layer = fmt::layer()
-                .with_ansi(config.log_file.is_none() && stderr().is_tty())
-                .with_writer(nb_output.clone())
-                .with_filter(log_filter)
-                .boxed();
+            let with_ansi = config.log_file.is_none() && stderr().is_tty();
 
-            layers.push(fmt_layer);
+            if config.log_targets.is_empty() {
+                // Output to file or to stderr with ANSI colors
+                let fmt_layer = fmt::layer()
+                    .with_ansi(with_ansi)
+                    .with_writer(nb_output.clone())
+                    .with_filter(log_filter)
+                    .boxed();
+
+                layers.push(fmt_layer);
+            } else {
+                // RUST_LOG_TARGETS routes individual tracing targets to their own format
+                // and/or file. Targets reformatted as JSON on the stream, or sent to a
+                // file, are excluded from the human-readable layer so each event is
+                // emitted exactly once. The env filter above still governs whether these
+                // events fire at all (so a target must also be enabled in `RUST_LOG`,
+                // since the global level filter gates callsites by the env filter's max
+                // level); this only changes where/how matching events are written.
+                //
+                // Text-on-stream targets need no special layer — they already appear on
+                // the human-readable layer — so they are not excluded and get no layer.
+                let excluded: Vec<String> = config
+                    .log_targets
+                    .iter()
+                    .filter(|t| t.file.is_some() || t.format == LogFormat::Json)
+                    .map(|t| t.target.clone())
+                    .collect();
+                // TRACE is the identity for the env filter's hint under `And`'s `min`, so the
+                // human-readable layer keeps its env-filter level hint rather than degrading
+                // to a dynamic per-event check.
+                let exclude =
+                    filter::filter_fn(move |meta| !target_matches(&excluded, meta.target()))
+                        .with_max_level_hint(LevelFilter::TRACE);
+                let fmt_layer = fmt::layer()
+                    .with_ansi(with_ansi)
+                    .with_writer(nb_output.clone())
+                    .with_filter(log_filter.and(exclude))
+                    .boxed();
+                layers.push(fmt_layer);
+
+                // One non-blocking writer per unique file, shared by that file's layers.
+                // `open_target_file` panics if a file's directory cannot be created.
+                let mut file_writers: HashMap<String, NonBlocking> = HashMap::new();
+                for path in config.log_targets.iter().filter_map(|t| t.file.as_ref()) {
+                    if !file_writers.contains_key(path) {
+                        let (writer, guard) = open_target_file(path);
+                        file_writers.insert(path.clone(), writer);
+                        file_guards.push(guard);
+                    }
+                }
+
+                // One layer per routed target: its format, to its sink (file or stream).
+                for log_target in &config.log_targets {
+                    // Text on the normal stream is already produced by the main layer.
+                    if log_target.file.is_none() && log_target.format == LogFormat::Text {
+                        continue;
+                    }
+                    let writer = match &log_target.file {
+                        // Every file path was opened (or panicked) in the loop above, so the
+                        // writer is guaranteed present; the default is unreachable.
+                        Some(path) => file_writers
+                            .get(path)
+                            .cloned()
+                            .unwrap_or_else(|| nb_output.clone()),
+                        None => nb_output.clone(),
+                    };
+                    let target_filter = filter::Targets::new()
+                        .with_target(log_target.target.clone(), LevelFilter::TRACE);
+                    let layer = match log_target.format {
+                        LogFormat::Json => fmt::layer()
+                            .with_file(true)
+                            .with_line_number(true)
+                            .json()
+                            .with_writer(writer)
+                            .with_filter(target_filter)
+                            .boxed(),
+                        LogFormat::Text => fmt::layer()
+                            .with_ansi(false)
+                            .with_writer(writer)
+                            .with_filter(target_filter)
+                            .boxed(),
+                    };
+                    layers.push(layer);
+                }
+            }
 
             if config.log_file.is_none() && stderr().is_tty() && !config.user_info_target.is_empty()
             {
@@ -717,7 +923,13 @@ impl TelemetryConfig {
 
         // The guard must be returned and kept in the main fn of the app, as when it's dropped then the output
         // gets flushed and closed. If this is dropped too early then no output will appear!
-        let guards = TelemetryGuards::new(config_clone, worker_guard, provider, subscriber_guard);
+        let guards = TelemetryGuards::new(
+            config_clone,
+            worker_guard,
+            file_guards,
+            provider,
+            subscriber_guard,
+        );
 
         (
             guards,
@@ -853,5 +1065,95 @@ mod tests {
     #[test]
     fn testing_logger_2() {
         init_for_testing();
+    }
+
+    #[test]
+    fn json_log_target_matching() {
+        let targets = vec!["graphql_request".to_string(), "my_crate::api".to_string()];
+
+        // Exact match and `mod::path` children of a configured target match.
+        assert!(target_matches(&targets, "graphql_request"));
+        assert!(target_matches(&targets, "graphql_request::capture"));
+        assert!(target_matches(&targets, "my_crate::api"));
+        assert!(target_matches(&targets, "my_crate::api::handler"));
+
+        // Raw-prefix semantics, matching `RUST_LOG`/`Targets`: a target that shares a string
+        // prefix also matches, even when it is not a `::` path child. This must agree with the
+        // JSON layer's `Targets` filter so opted-in events are never emitted twice.
+        assert!(target_matches(&targets, "graphql_request_internal"));
+        assert!(target_matches(&targets, "my_crate::apidocs"));
+
+        // Targets that do not share a prefix do not match.
+        assert!(!target_matches(&targets, "graphql"));
+        assert!(!target_matches(&targets, "other"));
+
+        // An empty target list matches nothing.
+        assert!(!target_matches(&[], "graphql_request"));
+    }
+
+    #[test]
+    fn with_log_target_appends() {
+        let config = TelemetryConfig::new()
+            .with_log_target(
+                "graphql_request",
+                LogFormat::Json,
+                Some("/var/log/x.ndjson"),
+            )
+            .with_log_target("foo", LogFormat::Text, None);
+        assert_eq!(config.log_targets.len(), 2);
+        assert_eq!(config.log_targets[0].target, "graphql_request");
+        assert_eq!(config.log_targets[0].format, LogFormat::Json);
+        assert_eq!(
+            config.log_targets[0].file.as_deref(),
+            Some("/var/log/x.ndjson")
+        );
+        assert_eq!(config.log_targets[1].target, "foo");
+        assert_eq!(config.log_targets[1].format, LogFormat::Text);
+        assert_eq!(config.log_targets[1].file, None);
+    }
+
+    #[test]
+    fn parse_log_targets_formats_and_files() {
+        // Bare target → text on the stream (the default format).
+        let t = parse_log_targets("graphql_request");
+        assert_eq!(t.len(), 1);
+        assert_eq!(t[0].target, "graphql_request");
+        assert_eq!(t[0].format, LogFormat::Text);
+        assert_eq!(t[0].file, None);
+
+        // Format and/or file, comma-separated, with surrounding whitespace.
+        let t = parse_log_targets(
+            "a=text, b=json@/var/log/b.ndjson , c@/var/log/c.log, d=text@/var/log/d.log",
+        );
+        assert_eq!(t.len(), 4);
+        assert_eq!(
+            (&*t[0].target, t[0].format, t[0].file.as_deref()),
+            ("a", LogFormat::Text, None)
+        );
+        assert_eq!(
+            (&*t[1].target, t[1].format, t[1].file.as_deref()),
+            ("b", LogFormat::Json, Some("/var/log/b.ndjson"))
+        );
+        // `@file` with no format defaults to text.
+        assert_eq!(
+            (&*t[2].target, t[2].format, t[2].file.as_deref()),
+            ("c", LogFormat::Text, Some("/var/log/c.log"))
+        );
+        assert_eq!(
+            (&*t[3].target, t[3].format, t[3].file.as_deref()),
+            ("d", LogFormat::Text, Some("/var/log/d.log"))
+        );
+
+        // Empty / whitespace-only entries are ignored.
+        assert!(parse_log_targets("").is_empty());
+        assert!(parse_log_targets("  ,  , ").is_empty());
+    }
+
+    #[test]
+    #[should_panic(expected = "cannot create directory for RUST_LOG_TARGETS file")]
+    fn open_target_file_panics_on_uncreatable_dir() {
+        // `/dev/null` is not a directory, so create_dir_all under it fails deterministically —
+        // a bad RUST_LOG_TARGETS file path must hard-fail init rather than silently degrade.
+        let _ = open_target_file("/dev/null/x/test.log");
     }
 }
