@@ -204,7 +204,19 @@ impl Workload<dyn Payload> for AddrBalDepositWorkload {
                     vec![coin_balance, recipient_arg],
                 );
             }
-            let tx = tx_builder.ensure_unique().build_and_sign(keypair.as_ref());
+            // Seeding transactions run exactly once in init() with no retry loop, so they
+            // must not land in the crash-recovery poison set.
+            let tx_data = tx_builder.ensure_unique().build();
+            #[cfg(msim)]
+            let tx_data = {
+                let mut d = tx_data;
+                sui_core::crash_recovery::mine_non_poison_transaction(&mut d, keypair.as_ref());
+                d
+            };
+            let tx = sui_types::transaction::Transaction::from_data_and_signer(
+                tx_data,
+                vec![keypair.as_ref()],
+            );
             let proxy_ref = execution_proxy.clone();
             futures.push(async move {
                 let result = proxy_ref.execute_transaction_block(tx).await;
