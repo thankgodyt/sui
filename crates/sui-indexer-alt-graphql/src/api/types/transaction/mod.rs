@@ -70,11 +70,6 @@ pub(crate) struct TransactionContents {
     pub(crate) contents: Option<Arc<NativeTransactionContents>>,
 }
 
-/// Transaction cursor in the gRPC wire format (`CursorToken` from `sui-rpc-api`). GraphQL emits
-/// the cursor with `checkpoint` and `scope_digest` zeroed since the PG path neither stores the
-/// per-cursor checkpoint nor binds cursors to a filter scope; only `position` (the
-/// `tx_sequence_number`) is read on the consume side. Holding the structured form gives us
-/// validation for free at parse time and byte-for-byte compatibility with gRPC-issued cursors.
 pub(crate) type CTransaction = BcsCursor<CursorToken>;
 
 pub(crate) struct TransactionConnection {
