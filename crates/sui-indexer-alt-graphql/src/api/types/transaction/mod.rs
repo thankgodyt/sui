@@ -1,7 +1,6 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::ops::Deref;
 use std::sync::Arc;
 
 use anyhow::Context as _;
@@ -22,6 +21,9 @@ use sui_indexer_alt_reader::kv_loader::TransactionContents as NativeTransactionC
 use sui_indexer_alt_reader::pg_reader::PgReader;
 use sui_indexer_alt_reader::tx_digests::TxDigestKey;
 use sui_pg_db::query::Query;
+use sui_rpc_api::ledger_history::query_options::CursorKind;
+use sui_rpc_api::ledger_history::query_options::CursorToken;
+use sui_rpc_api::ledger_history::query_options::QueryType;
 use sui_sql_macro::query;
 use sui_types::base_types::SuiAddress as NativeSuiAddress;
 use sui_types::digests::TransactionDigest;
@@ -29,7 +31,7 @@ use sui_types::transaction::TransactionDataAPI;
 use sui_types::transaction::TransactionExpiration;
 
 use crate::api::scalars::base64::Base64;
-use crate::api::scalars::cursor::JsonCursor;
+use crate::api::scalars::cursor::BcsCursor;
 use crate::api::scalars::digest::Digest;
 use crate::api::scalars::fq_name_filter::FqNameFilter;
 use crate::api::scalars::id::Id;
@@ -68,7 +70,7 @@ pub(crate) struct TransactionContents {
     pub(crate) contents: Option<Arc<NativeTransactionContents>>,
 }
 
-pub(crate) type CTransaction = JsonCursor<u64>;
+pub(crate) type CTransaction = BcsCursor<CursorToken>;
 
 pub(crate) struct TransactionConnection {
     pub edges: Vec<Edge<String, Transaction, EmptyFields>>,
@@ -280,8 +282,8 @@ impl Transaction {
         page: &Page<CTransaction>,
         filter: TransactionFilter,
     ) -> Result<TransactionConnection, RpcError> {
-        let after = page.after().map(|c| **c);
-        let before = page.before().map(|c| **c);
+        let after = page.after().map(|c| c.position);
+        let before = page.before().map(|c| c.position);
 
         let filtered: Vec<_> = transactions
             .iter()
@@ -293,7 +295,14 @@ impl Transaction {
 
         page.paginate_results(
             filtered,
-            |tx| JsonCursor::new(tx.tx_sequence_number),
+            |tx| {
+                BcsCursor::new(CursorToken {
+                    query_type: QueryType::Transactions,
+                    kind: CursorKind::Item,
+                    checkpoint: 0,
+                    position: tx.tx_sequence_number,
+                })
+            },
             |tx| Transaction::with_contents(scope.clone(), tx.contents.clone()),
         )
         .map(Into::into)
@@ -366,7 +375,14 @@ impl Transaction {
 
         page.paginate_results(
             tx_digests(ctx, &tx_sequence_numbers).await?,
-            |(s, _)| JsonCursor::new(*s),
+            |(s, _)| {
+                BcsCursor::new(CursorToken {
+                    query_type: QueryType::Transactions,
+                    kind: CursorKind::Item,
+                    checkpoint: 0,
+                    position: *s,
+                })
+            },
             |(_, d)| Ok(Self::with_digest(scope.clone(), d)),
         )
         .map(Into::into)
@@ -446,7 +462,7 @@ impl TransactionConnection {
 
 impl TxBoundsCursor for CTransaction {
     fn tx_sequence_number(&self) -> u64 {
-        *self.deref()
+        self.position
     }
 }
 
